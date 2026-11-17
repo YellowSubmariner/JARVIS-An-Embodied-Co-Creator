@@ -8,11 +8,20 @@ An Embodied Agent for Collaborative Tabletop Creation and Local Editing.
 
 当前仓库用于维护项目方案与协作文档，完整共创系统的功能和阶段仍为实施与验收目标；已发布的现场辅助软件见下方“辅助软件”部分。模型选型、真机接入和实际表现以代码与测试记录为准。
 
-**当前路线（2026-11-06）：选择 π0.5，以 LeRobot 的 PyTorch＋LoRA 路线开展自采 Kinova 数据微调。此前的 VLA 代码和权重无法取得；团队报告已有控制程序或遥操作可完成取放，下一步检查其接口并接入录制。现场电脑承担采集、控制、数据处理与 Agent 开发；π0.5 的本地推理尚未验证，训练与备用推理资源需先小规模试跑。具体电脑清单在团队本地保存。**
+**当前路线（2026-11-17）：团队分两组并行推进——微调组负责数据采集与 π0.5（LeRobot PyTorch＋LoRA）微调及云端/4090 推理服务；Harness 组负责可交互、工具调用与三层 Memory 维护的智能体框架（见 [`harness/`](harness/README.md)，当前已接入 DeepSeek-V4.1-Flash / `deepseek-flash` 并通过 Mock 闭环验证）。**
 
-**硬件接入更新（2026-11-02）：已通过 Kortex API 核实为 Kinova Gen3 Ultra Lightweight Robot（L53K，7 自由度），夹爪为 Robotiq 2F-85。通过网线连接机械臂，已使用 Python Kortex SDK 完成登录、状态读取及 J2/J3 角度参考登记。新电脑配置、现场手动摆位后标定及 Codex 提示词见 [Kinova_Kortex_Windows_从零配置与关节标定指南](docs/Kinova_Kortex_Windows_从零配置与关节标定指南.md)。腕部视觉模块已重新被设备列表识别，视频画面仍待验收。现场操作者报告此前已成功进行 VLA 推理；具体模型、动作适配和任务表现仍需项目验收记录。原先针对 FR3／DROID 的模型适配假设需重新验证。**
+**前期路线与硬件更新（2026-11-06 / 11-02）：**选择 π0.5，以 LeRobot 的 PyTorch＋LoRA 路线开展自采 Kinova 数据微调。此前的 VLA 代码和权重无法取得；已通过 Kortex API 核实为 Kinova Gen3 Ultra Lightweight Robot（L53K，7 自由度），夹爪为 Robotiq 2F-85。通过网线连接机械臂，已使用 Python Kortex SDK 完成登录、状态读取及 J2/J3 角度参考登记。新电脑配置、现场手动摆位后标定及 Codex 提示词见 [Kinova_Kortex_Windows_从零配置与关节标定指南](docs/Kinova_Kortex_Windows_从零配置与关节标定指南.md)。
 
-## 辅助软件：JARVIS Robot Console
+## 核心模块与软件
+
+### 1. Physical Agent Harness（`harness/`）
+
+负责自然语言交互、工具门控、计划校验/确认、三层结构化 Memory（核验场景快照、保护区、事件历史与用户笔记）以及执行核验。当前先以 `MockTable` / `MockArm` 跑通人工改积木检测、自动保护、冲突询问与抓空重试闭环，待微调组交付云端/4090 π0.5 推理接口后通过 `Pi05RemoteArm` 接入真机。
+
+- **使用说明与离线测试：** [`harness/README.md`](harness/README.md)
+- **快速体验：** 在 `harness/` 目录下运行 `python3 -m jarvis_harness --layout house_a`
+
+### 2. 现场采集软件：JARVIS Robot Console
 
 我们已为本项目开发并独立发布 [JARVIS Robot Console](https://github.com/YellowSubmariner/JARVIS-Robot-Console)，作为 Windows 现场视觉辅助软件。当前提供**腕部相机**和 **Astra 全局相机**两个页面，支持两路独立取流、连接与重连、断线自动重试和截图，并为后续增加功能页面预留结构。
 
@@ -36,6 +45,7 @@ An Embodied Agent for Collaborative Tabletop Creation and Local Editing.
 
 | 文档 | 内容 |
 | --- | --- |
+| [Project JARVIS 开题报告（Final PDF）](docs/Project_JARVIS_Opening_Report_Final.pdf) | 正式英文开题报告（2026-11-12 定稿）：背景、技术路线、Harness 与日程预算 |
 | [开题报告叙事与结构建议](docs/Project_JARVIS_开题报告叙事与结构建议.md) | 以“赛博造物”统一背景、项目目标与创新点，衔接十章报告结构；2026-11-07 |
 | [π0.5：Kinova 数据采集与微调部署指南](docs/PI05_Kinova_数据采集与微调部署指南.md) | 关节角生成动作标签、双相机与 Kortex 采集、数据转换、权重下载、LoRA 训练及部署；当前操作入口 |
 | [JARVIS 分阶段任务清单](docs/JARVIS_分阶段任务清单.md) | P0–P7 的可勾选任务、交付物、阶段通过条件和 GPU 总预算；2026-11-06 |

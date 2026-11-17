@@ -7,6 +7,8 @@
 | 现在要做什么 | 先读 |
 | --- | --- |
 | 快速了解项目与当前条件 | [仓库 README](../README.md) |
+| 阅读正式开题报告（Final PDF） | [Project JARVIS 开题报告](Project_JARVIS_Opening_Report_Final.pdf) |
+| 运行或对接智能体 Harness 框架 | [JARVIS Harness 说明](../harness/README.md) |
 | 理解 JARVIS、Agent、Harness 和 ScenePatch 的设计 | [Background：项目方案](Background.md) |
 | 撰写开题报告的背景叙事与产品愿景 | [赛博造物：为人的想象构建第二具身体](Project_JARVIS_赛博造物_背景叙事.md) |
 | 将“赛博造物”贯穿开题报告各章 | [开题报告叙事与结构建议](Project_JARVIS_开题报告叙事与结构建议.md) |

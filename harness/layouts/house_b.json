@@ -1,0 +1,22 @@
+{
+  "name": "house_b",
+  "title": "小屋 B：蓝屋顶、双黄窗、红墙",
+  "rows": ["A", "B", "C", "D"],
+  "cols": 4,
+  "supply": ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"],
+  "recycle": ["R1", "R2", "R3", "R4", "R5", "R6"],
+  "regions": {
+    "屋顶": ["A1", "A2", "A3", "A4"],
+    "左窗": ["B1"],
+    "右窗": ["B4"],
+    "墙": ["B2", "B3", "C1", "C2", "C3", "C4"],
+    "地基": ["D1", "D2", "D3", "D4"]
+  },
+  "initial": {
+    "A1": "blue", "A2": "blue", "A3": "blue", "A4": "blue",
+    "B1": "yellow", "B2": "red", "B3": "red", "B4": "yellow",
+    "C1": "red", "C2": "red", "C3": "red", "C4": "red",
+    "S1": "red", "S2": "red", "S3": "yellow", "S4": "yellow",
+    "S5": "blue", "S6": "blue"
+  }
+}
