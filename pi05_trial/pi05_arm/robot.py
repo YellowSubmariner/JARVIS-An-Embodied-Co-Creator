@@ -70,6 +70,11 @@ def target_for(actions, measured, *, reach=False):
     return limited_target(actions[WINDOW - 1], measured, reach=reach)
 
 
+def check_cancel(event):
+    if event is not None and event.is_set():
+        raise InterruptedError("操作已取消")
+
+
 class ArmInMotion(RuntimeError):
     """Transient state between a waypoint notification and stationary feedback."""
 
@@ -108,7 +113,7 @@ class Robot:
     def stop(self):
         self.base.Stop(options=self.options)
 
-    def move(self, target, origin, expires, speed=MAX_SPEED_DPS, *, reach=False):
+    def move(self, target, origin, expires, speed=MAX_SPEED_DPS, *, reach=False, cancel=None, log=print):
         current = self.state()
         if difference_deg(current, origin) > 0.75 or abs(current[-1] - origin[-1]) > 0.04:
             raise ValueError("推理期间实测姿态发生变化")
@@ -135,11 +140,19 @@ class Robot:
             try:
                 if time.monotonic() > expires:
                     raise TimeoutError("预测已过期")
+                check_cancel(cancel)
                 self.base.ExecuteWaypointTrajectory(trajectory, options=self.options)
-                try:
-                    event = events.get(timeout=point.duration + 4)
-                except Empty:
-                    raise TimeoutError("等待 Kortex 航点结束超时") from None
+                until = time.monotonic() + point.duration + 4
+                while True:
+                    check_cancel(cancel)
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("等待 Kortex 航点结束超时")
+                    try:
+                        event = events.get(timeout=min(0.1, remaining))
+                        break
+                    except Empty:
+                        continue
                 if event.action_event != self.pb.ACTION_END:
                     raise RuntimeError(f"Kortex 中止了航点\n{event}")
             finally:
@@ -149,16 +162,17 @@ class Robot:
         current = self.settled_state() if distance > 0.15 else self.state()
         if difference_deg(current, target) > 0.8:
             raise RuntimeError("实测关节未到达本轮航点")
-        print(f"到位反馈 | 最大实测关节位移 {difference_deg(origin, current):.2f}° | "
+        log(f"到位反馈 | 最大实测关节位移 {difference_deg(origin, current):.2f}° | "
               f"目标误差 {difference_deg(current, target):.2f}°", flush=True)
         grip_target = limited_grip(target[-1], current[-1])
         send_grip = abs(current[-1] - grip_target) > 0.01
-        print(f"夹爪 | 实测 {current[-1]:.2%} | 受限目标 {grip_target:.2%} | "
+        log(f"夹爪 | 实测 {current[-1]:.2%} | 受限目标 {grip_target:.2%} | "
               f"{'请求下发' if send_grip else '差值未过门槛'}", flush=True)
         if send_grip:
             command = self.pb.GripperCommand(mode=self.pb.GRIPPER_POSITION)
             finger = command.gripper.finger.add()
             finger.finger_identifier, finger.value = 1, grip_target
+            check_cancel(cancel)
             self.base.SendGripperCommand(command, options=self.options)
 
 

@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from .robot import MAX_SPEED_DPS, MIN_SPEED_DPS, WINDOW, connect, difference_deg, target_for, waypoint_duration
+from .robot import MAX_SPEED_DPS, MIN_SPEED_DPS, WINDOW, check_cancel, connect, difference_deg, target_for, waypoint_duration
 
 REMOTE = "/root/autodl-tmp/jarvis"
 DEFAULT_HOST = "jarvis-gpu"
@@ -19,14 +19,19 @@ DEFAULT_HOST = "jarvis-gpu"
 def ssh_command(args, mode):
     cmd = f"cd {REMOTE} && exec lerobot/.venv/bin/python -u instruction_arm/cloud.py {mode}"
     port = ["-p", str(args.port)] if args.port is not None else []
-    return ["ssh", "-T", "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=5",
+    options = []
+    if getattr(args, "desktop", False):
+        options.extend(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"])
+    if getattr(args, "identity", ""):
+        options.extend(["-i", args.identity, "-o", "IdentitiesOnly=yes"])
+    return ["ssh", "-T", *options, "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=2", *port, args.host, cmd]
 
 
 @contextmanager
-def policy_session(args):
+def policy_session(args, *, cancel=None, log=print):
     started = time.monotonic()
-    print("正在建立 SSH 会话、导入推理环境并加载 LoRA…", flush=True)
+    log("正在建立 SSH 会话、导入推理环境并加载 LoRA…", flush=True)
     proc = subprocess.Popen(ssh_command(args, "serve"), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     lines = Queue()
 
@@ -40,12 +45,19 @@ def policy_session(args):
     threading.Thread(target=read, daemon=True).start()
 
     def receive(timeout):
-        try:
-            line = lines.get(timeout=timeout)
-        except Empty:
-            raise TimeoutError("等待云端策略响应超时") from None
+        until = time.monotonic() + timeout
+        while True:
+            check_cancel(cancel)
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("等待云端策略响应超时")
+            try:
+                line = lines.get(timeout=min(0.2, remaining))
+                break
+            except Empty:
+                continue
         if line is None:
-            raise ConnectionError("SSH 连接已结束，请查看上方错误")
+            raise ConnectionError("SSH 或云端进程已退出。请检查 AutoDL 是否开机、SSH 地址、端口、密钥及后台窗口中的错误。")
         response = json.loads(line)
         if "error" in response:
             raise RuntimeError(response["error"])
@@ -64,7 +76,7 @@ def policy_session(args):
         handshake = receive(240)
         if handshake.get("version") != 1 or handshake.get("ready") is not True:
             raise ValueError("云端策略未就绪")
-        print(f"SSH 启动至模型就绪 {time.monotonic()-started:.2f}s | {handshake['checkpoint']}", flush=True)
+        log(f"SSH 启动至模型就绪 {time.monotonic()-started:.2f}s | {handshake['checkpoint']}", flush=True)
         yield predict
     finally:
         proc.stdin.close()
@@ -76,39 +88,47 @@ def policy_session(args):
         proc.stdout.close()
 
 
-def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, reach=False, preview_first=False):
+def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, reach=False, preview_first=False,
+        confirm=None, cancel=None, log=print, show_observation=None, show_plan=None):
     from .cameras import observe
 
     def propose(seq, timeout):
+        check_cancel(cancel)
         start = time.monotonic()
         sample, observed_at = observe(robot, feeds, task)
+        if seq == 0 and show_observation:
+            show_observation(sample)
         sent = time.monotonic()
+        check_cancel(cancel)
         actions = predict(sample, seq, timeout)
         received = time.monotonic()
         origin = sample["state"]
         target = target_for(actions, origin, reach=reach)
         distance = difference_deg(origin, target)
+        if seq == 0 and show_plan:
+            show_plan(distance, origin[-1], target[-1])
         raw = actions[WINDOW - 1]
         duration = waypoint_duration(speed, distance if reach else None)
-        print(f"第 {seq} 轮 | 取图/停稳 {sent-start:.2f}s | 推理往返 {received-sent:.2f}s | "
+        log(f"第 {seq} 轮 | 取图/停稳 {sent-start:.2f}s | 推理往返 {received-sent:.2f}s | "
               f"观测年龄 {received-observed_at:.2f}s | 第{WINDOW}步原始 {difference_deg(origin, raw):.2f}°"
               f" → 计划 {distance:.2f}° | 第50步原始 {difference_deg(origin, actions[-1]):.2f}°（仅诊断）"
               f" | 夹爪 实测 {origin[-1]:.2%} → 原始 {raw[-1]:.2%} → 计划 {target[-1]:.2%}"
               f" | 速度上限 {speed:g}°/s | 航点预算 {duration:.2f}s", flush=True)
-        print("目标(rad, 夹爪0–1): " + " ".join(f"{v:.3f}" for v in target), flush=True)
+        log("目标(rad, 夹爪0–1): " + " ".join(f"{v:.3f}" for v in target), flush=True)
         return target, origin, observed_at
 
     if execute:
-        print("正在用现场图像预热，首次预测仅用于预览。", flush=True)
+        log("正在用现场图像预热，首次预测仅用于预览。", flush=True)
         if preview_first:
             propose(0, 90)
-            if input("确认现场可运动后输入 执行，其他输入退出：").strip() != "执行":
+            approved = confirm() if confirm else input("确认现场可运动后输入 执行，其他输入退出：").strip() == "执行"
+            if not approved:
                 return
         else:
             sample, _ = observe(robot, feeds, task)
             started = time.monotonic()
             predict(sample, 0, 90)
-            print(f"预热推理往返 {time.monotonic()-started:.2f}s", flush=True)
+            log(f"预热推理往返 {time.monotonic()-started:.2f}s", flush=True)
     moving = False
     try:
         for n in range(1, rounds + 1 if execute else 2):
@@ -116,12 +136,13 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
             if execute:
                 if time.monotonic() > observed_at + 3:
                     raise TimeoutError("观测已超过 3 秒，本轮停止")
+                check_cancel(cancel)
                 moving = True
                 started = time.monotonic()
-                robot.move(target, origin, observed_at + 3, speed, reach=reach)
-                print(f"执行与到位反馈 {time.monotonic()-started:.2f}s", flush=True)
+                robot.move(target, origin, observed_at + 3, speed, reach=reach, cancel=cancel, log=log)
+                log(f"执行与到位反馈 {time.monotonic()-started:.2f}s", flush=True)
         if execute:
-            print("已达到轮数上限。请根据积木是否被夹起并离开桌面判定结果。")
+            log("已达到轮数上限。请根据积木是否被夹起并离开桌面判定结果。")
     finally:
         if moving:
             robot.stop()

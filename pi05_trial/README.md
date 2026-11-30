@@ -2,9 +2,20 @@
 
 这个文件夹可以单独复制到实验室的 Windows 电脑。以「拿起蓝色方块」为例，Windows 采集顶视图、腕部图、七个关节角和夹爪开度，把它们连同原句通过 SSH 发给云端 π0.5。微调后的模型给出目标，Windows 端将目标缩小为一个低速短航点，通过 Kortex SDK 执行。手臂停稳后重新取图，再决定下一步。GPT、DeepSeek 和项目的 Harness 均不参与这条控制链。
 
+## Windows 日常操作
+
+下载[Windows 桌面试用包](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-desktop-v0.2.0-rc1/jarvis-arm-desktop-windows.zip)，解压到单独的新文件夹，双击 **开始试抓.cmd**。这条入口直接启动试跑窗口。现场录制程序可以一直关着；试跑窗口会自行打开相机和 Kortex 连接。
+
+1. **首次设置一次。** 如果窗口要求选择解释器，请选现场 Kortex 环境的 `python.exe`。缺少相机组件时点“是”安装。第一次预览会打开“连接设置”，粘贴 AutoDL 的 SSH 登录命令，或沿用 Windows OpenSSH 的服务器别名；使用专用 SSH 私钥时点“选择”指定已有的文件。点“保存”。桌面模式使用 SSH 密钥或 ssh-agent 登录。
+2. **输入指令并点“预览指令”。** 例如“拿起蓝色方块”。窗口会显示加载进度、用时、两张取景快照和计划位移。机械臂凭据会按 IP 与用户名从当前 Windows 用户的凭据管理器读取；没有对应记录时，窗口会要求输入本次密码。
+3. **确认后点“执行指令”。** 使用同一个云端模型进程重新取图后执行。默认速度上限 1°/s、单轮最多 4°、最多 80 轮。“只走一轮”可以在预览前勾选。点“停止试跑”或关闭窗口会请求取消并释放设备；紧急情况使用现场实体急停。画面是执行前快照，抓取结果看现场实物。
+4. 如需排错，点“日志 → 复制日志”。再次试跑时，直接双击同一个入口；连接设置保存在当前用户的 `%LOCALAPPDATA%\JarvisArmTrial`。设置文件仅保存连接选项、解释器和密钥路径。
+
+这个独立包基于本地候选分支。已发布的 v0.1.0 ZIP 是之前的命令行版本；保留 Windows 上已修改的现场目录，两个文件夹可以并列使用。
+
 ## 现场失败后的诊断
 
-团队在 Windows 现场版上报告蓝块抓取失败、等待数分钟、三轮只移动很小幅度。本地候选修改基于公开标签 `pi05-trial-v0.1.0`。现场版另有凭据读取、到位等待、SSH 退出提示和日志修改；合并应以现场源码为准。下文原有下载链接指向已发布的 v0.1.0，新增参数只在本候选源码中提供。
+团队在 Windows 现场版上报告蓝块抓取失败、等待数分钟、三轮只移动很小幅度。本地候选修改基于公开标签 `pi05-trial-v0.1.0`。现场版另有未取得的凭据读取、到位等待、SSH 退出提示和日志修改；合并应以现场源码为准。桌面试用包包含本节的诊断工具与参数。
 
 **已有现场版可以独立运行离线诊断。** 只需取本目录的 `blue_replay.py`，在现场原有 SSH 配置生效的 PowerShell 中运行。这个脚本把自身通过 SSH 标准输入传给云端 Python，读取已部署的云端入口、验证集与权重，整个过程无需打开相机或登录机械臂。可传 `--host SSH别名`，必要时加 `--port 端口数字`。
 
@@ -37,7 +48,7 @@ python .\blue_replay.py
 
 ## 2. 在 Windows 安装和配置
 
-1. 下载并解压[独立 Windows 试跑包](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-trial-v0.1.0/jarvis-arm-windows.zip)，或者克隆仓库。进入 `pi05_trial` 文件夹，在能看到 `jarvis-arm.cmd` 的目录打开 PowerShell。
+1. 旧版命令行用户可下载并解压[v0.1.0 Windows 试跑包](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-trial-v0.1.0/jarvis-arm-windows.zip)，或者克隆仓库。进入 `pi05_trial` 文件夹，在能看到 `jarvis-arm.cmd` 的目录打开 PowerShell。
 2. 运行下面的安装命令。启动器依次查找 `JARVIS_KORTEX_PYTHON`、`%USERPROFILE%\Documents\KinovaKortex\work\kortex-env\Scripts\python.exe`、PATH 中的 `python`，检查 SDK 能否导入，然后安装相机依赖。团队现场使用的 Kortex SDK 版本是 2.8.0.post5。
 
    ```powershell
