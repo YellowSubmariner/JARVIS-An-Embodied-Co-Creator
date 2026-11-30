@@ -1,0 +1,158 @@
+"""Kinova Gen3 and Robotiq position control for a supervised tabletop trial."""
+import math
+import time
+from contextlib import ExitStack, contextmanager
+from queue import Empty, Queue
+
+REFS = (0, 340, 180, 214, 0, 310, 90)
+WINDOW = 10  # 0.5 s of a 20 Hz demonstration
+MAX_RAW_DEG = 8.0
+MAX_STEP_DEG = 1.5
+MAX_SPEED_DPS = 2.0
+MIN_SPEED_DPS = 0.5
+MIN_DURATION_S = 3.0
+MAX_GRIP_STEP = 0.04
+
+
+def measured_state(feedback):
+    motors = feedback.interconnect.gripper_feedback.motor
+    joints = feedback.actuators
+    if len(joints) != 7 or len(motors) != 1:
+        raise ValueError("需要 7 个关节和 1 个夹爪电机的反馈")
+    components = (feedback.base, feedback.interconnect, feedback.interconnect.gripper_feedback, *joints)
+    if any(p.fault_bank_a or p.fault_bank_b for p in components):
+        raise RuntimeError("机械臂报告故障")
+    q = [math.radians(ref + (j.position - ref + 180) % 360 - 180) for j, ref in zip(joints, REFS)]
+    grip = motors[0].position / 100
+    if not all(map(math.isfinite, q)) or not 0 <= grip <= 1:
+        raise ValueError("关节或夹爪反馈无效")
+    return [*q, grip]
+
+
+def difference_deg(a, b):
+    # Both arguments use the training branches, so a 2π error must be rejected.
+    return max(abs(math.degrees(x - y)) for x, y in zip(a[:7], b[:7]))
+
+
+def limited_grip(goal, measured):
+    delta = max(-MAX_GRIP_STEP, min(MAX_GRIP_STEP, goal - measured))
+    return max(0.0, min(1.0, measured + delta))
+
+
+def limited_target(goal, measured):
+    """Shrink the entire joint displacement vector by one factor to preserve its direction."""
+    distance = difference_deg(goal, measured)
+    scale = MAX_STEP_DEG / distance if distance > MAX_STEP_DEG else 1.0
+    joints = [q + (t - q) * scale for t, q in zip(goal[:7], measured[:7])]
+    return joints + [limited_grip(goal[-1], measured[-1])]
+
+
+def waypoint_duration(speed):
+    if not MIN_SPEED_DPS <= speed <= MAX_SPEED_DPS:
+        raise ValueError(f"关节速度范围为 {MIN_SPEED_DPS}–{MAX_SPEED_DPS} °/s")
+    return MIN_DURATION_S * MAX_SPEED_DPS / speed
+
+
+def target_for(actions, measured):
+    if not isinstance(actions, list) or len(actions) != 50 or any(
+        not isinstance(a, list) or len(a) != 8 or
+        not all(type(x) in (int, float) and math.isfinite(x) for x in a) for a in actions
+    ):
+        raise ValueError("云端动作应为 50 × 8 个有限数值")
+    for action in actions[:WINDOW]:
+        if difference_deg(action, measured) > MAX_RAW_DEG or not -0.05 <= action[7] <= 1.05:
+            raise ValueError("预测超出本轮试运行范围（8° / 夹爪 0–1，允许 0.05 数值偏差）")
+    return limited_target(actions[WINDOW - 1], measured)
+
+
+class Robot:
+    def __init__(self, base, cyclic, pb, options):
+        self.base, self.cyclic, self.pb, self.options = base, cyclic, pb, options
+
+    def state(self):
+        feedback = self.cyclic.RefreshFeedback(options=self.options)
+        if feedback.base.active_state != self.pb.ARMSTATE_SERVOING_READY:
+            raise RuntimeError(f"机械臂未处于可执行高层指令的静止状态 ({feedback.base.active_state})")
+        if any(not math.isfinite(j.velocity) or abs(j.velocity) > 1 for j in feedback.actuators):
+            raise RuntimeError("机械臂仍在运动")
+        return measured_state(feedback)
+
+    def stop(self):
+        self.base.Stop(options=self.options)
+
+    def move(self, target, origin, expires, speed=MAX_SPEED_DPS):
+        current = self.state()
+        if difference_deg(current, origin) > 0.75 or abs(current[-1] - origin[-1]) > 0.04:
+            raise ValueError("推理期间实测姿态发生变化")
+        target = limited_target(target, current)
+        distance = difference_deg(current, target)
+        trajectory = self.pb.WaypointList()
+        point = trajectory.waypoints.add().angular_waypoint
+        point.angles.extend(math.degrees(x) % 360 for x in target[:7])
+        point.maximum_velocities.extend([speed] * 7)
+        point.duration = waypoint_duration(speed)
+        if distance > 0.15:
+            report = self.base.ValidateWaypointList(trajectory, options=self.options)
+            if report.trajectory_error_report.trajectory_error_elements:
+                raise RuntimeError(f"Kortex 拒绝航点（最大位移 {distance:.2f}°，速度上限 {speed:g}°/s，"
+                                   f"时长 {point.duration:.2f}s）\n{report.trajectory_error_report}")
+            events = Queue()
+
+            def on_action(n):
+                if (n.handle.action_type == self.pb.EXECUTE_WAYPOINT_LIST
+                        and n.action_event in (self.pb.ACTION_END, self.pb.ACTION_ABORT)):
+                    events.put(n)
+
+            handle = self.base.OnNotificationActionTopic(on_action, self.pb.NotificationOptions(), options=self.options)
+            try:
+                if time.monotonic() > expires:
+                    raise TimeoutError("预测已过期")
+                self.base.ExecuteWaypointTrajectory(trajectory, options=self.options)
+                try:
+                    event = events.get(timeout=point.duration + 4)
+                except Empty:
+                    raise TimeoutError("等待 Kortex 航点结束超时") from None
+                if event.action_event != self.pb.ACTION_END:
+                    raise RuntimeError(f"Kortex 中止了航点\n{event}")
+            finally:
+                self.base.Unsubscribe(handle, options=self.options)
+        elif time.monotonic() > expires:
+            raise TimeoutError("预测已过期")
+        current = self.state()
+        if difference_deg(current, target) > 0.8:
+            raise RuntimeError("实测关节未到达本轮航点")
+        grip_target = limited_grip(target[-1], current[-1])
+        if abs(current[-1] - grip_target) > 0.01:
+            command = self.pb.GripperCommand(mode=self.pb.GRIPPER_POSITION)
+            finger = command.gripper.finger.add()
+            finger.finger_identifier, finger.value = 1, grip_target
+            self.base.SendGripperCommand(command, options=self.options)
+
+
+@contextmanager
+def connect(ip, username, password):
+    from kortex_api.RouterClient import RouterClient, RouterClientSendOptions
+    from kortex_api.SessionManager import SessionManager
+    from kortex_api.TCPTransport import TCPTransport
+    from kortex_api.autogen.client_stubs.BaseClientRpc import BaseClient
+    from kortex_api.autogen.client_stubs.BaseCyclicClientRpc import BaseCyclicClient
+    from kortex_api.autogen.messages import Base_pb2, Session_pb2
+
+    with ExitStack() as stack:
+        transport = TCPTransport()
+        router = RouterClient(transport, lambda _: None)
+        options = RouterClientSendOptions()
+        options.timeout_ms = 2000
+        transport.sock.settimeout(5)
+        transport.connect(ip, 10000)
+        stack.callback(transport.disconnect)
+        transport.sock.settimeout(None)
+        manager = SessionManager(router)
+        info = Session_pb2.CreateSessionInfo(username=username, password=password,
+                                             session_inactivity_timeout=60000, connection_inactivity_timeout=10000)
+        try:
+            manager.CreateSession(info, options=options)
+        finally:
+            info.ClearField("password")
+        stack.callback(manager.CloseSession, options=options)
+        yield Robot(BaseClient(router), BaseCyclicClient(router), Base_pb2, options)

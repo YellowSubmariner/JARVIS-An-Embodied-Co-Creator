@@ -1,0 +1,112 @@
+# 用一句中文指令试跑 Kinova Gen3
+
+这个文件夹可以单独复制到实验室的 Windows 电脑。以「拿起蓝色方块」为例，Windows 采集顶视图、腕部图、七个关节角和夹爪开度，把它们连同原句通过 SSH 发给云端 π0.5。微调后的模型给出目标，Windows 端将目标缩小为一个低速短航点，通过 Kortex SDK 执行。手臂停稳后重新取图，再决定下一步。GPT、DeepSeek 和项目的 Harness 均不参与这条控制链。
+
+第一次上机建议使用 **1°/s、1 轮**。这一轮每个关节最多动 **1.5°**，关节航点时长为 **6 秒**。单轮用于看方向、听控制器反馈；完成一次抓取通常需要多轮。2026-11-30 已在云端用真实蓝块验证帧跑通输入预处理，并在开发机用项目版本的 Kortex 消息完成控制逻辑测试。该版本的 Windows 真机抓取和 GPU 完整推理仍待现场验证。
+
+## 1. 准备两台机器
+
+| 位置 | 需要什么 | 负责什么 |
+| --- | --- | --- |
+| 实验室 Windows | 能登录 Gen3 的 Kortex Python 环境、OpenSSH 客户端、Astra 顶视相机、腕部 RTSP、可连云端的网络 | 读取双相机与反馈、检查动作、控制 Gen3 和 Robotiq 2F-85 |
+| 团队云服务器 | 训练时的 LeRobot 环境、基础模型、10,000 步 LoRA、分词器、数据元信息、支持 BF16 的 CUDA GPU | 加载策略，一次预测未来 50 步；每个 SSH 会话加载一次 |
+
+现场沿用采集示范时的相机位置和起始姿态。两路画面都应是 640×480 彩色图；用 Robot Console 核对画面后关闭取流，让试跑程序可以独占相机。首次运动时让现场操作员守在实体急停旁。程序没有桌面几何模型，航点通过校验后仍需观察周围物体。
+
+## 2. 在 Windows 安装和配置
+
+1. 下载并解压[独立 Windows 试跑包](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-trial-v0.1.0/jarvis-arm-windows.zip)，或者克隆仓库。进入 `pi05_trial` 文件夹，在能看到 `jarvis-arm.cmd` 的目录打开 PowerShell。
+2. 运行下面的安装命令。启动器依次查找 `JARVIS_KORTEX_PYTHON`、`%USERPROFILE%\Documents\KinovaKortex\work\kortex-env\Scripts\python.exe`、PATH 中的 `python`，检查 SDK 能否导入，然后安装相机依赖。团队现场使用的 Kortex SDK 版本是 2.8.0.post5。
+
+   ```powershell
+   .\jarvis-arm.cmd --setup
+   ```
+
+   如果提示找不到 SDK，指定你们**之前成功读取过机械臂状态**的那个解释器，再执行安装。例如把下面的路径换成现场实际路径。
+
+   ```powershell
+   $env:JARVIS_KORTEX_PYTHON = 'D:\KinovaKortex\work\kortex-env\Scripts\python.exe'
+   .\jarvis-arm.cmd --setup
+   ```
+
+3. 在同一个 PowerShell 窗口填入 AutoDL 控制台显示的 SSH 登录信息。以下两行是占位示例；第一项填 `用户名@主机名`，第二项只填端口数字。
+
+   ```powershell
+   $env:JARVIS_SSH_HOST = '用户名@主机名'
+   $env:JARVIS_SSH_PORT = '实际端口数字'
+   ssh -p $env:JARVIS_SSH_PORT $env:JARVIS_SSH_HOST
+   ```
+
+   登录成功后输入 `exit` 返回 Windows。新开 PowerShell 时需要重新设置这两个环境变量。团队若已在 Windows 的 `%USERPROFILE%\.ssh\config` 配好包含 HostName、User、Port 的 `Host jarvis-gpu` 别名，可以直接使用该别名，跳过环境变量设置。SSH 提示输入的是云服务器的密码；程序稍后提示的“现场 Kortex 密码”是机械臂账户的密码。
+
+## 3. 从无动作检查到抓取
+
+在同一个窗口按顺序运行。每一行是一次独立启动，看到预期结果后再进行下一行。
+
+| 步骤 | PowerShell 命令 | 预期结果 |
+| --- | --- | --- |
+| 1. 检查云端 | `.\jarvis-arm.cmd --check` | 返回 checkpoint、训练契约、`cuda` 和 `bf16`。后两项都为 true 才能运行模型 |
+| 2. 检查实际数据 | `.\jarvis-arm.cmd --sample` | 打印验证帧号和输入张量形状。可在无 GPU 模式运行 |
+| 3. 验证完整推理 | `.\jarvis-arm.cmd --smoke` | 用真实蓝块验证帧运行模型，返回 `shape: [50, 8]` 与第一个预测动作。前三步均无需连接机械臂 |
+| 4. 预览现场指令 | `.\jarvis-arm.cmd --joint-speed 1 "拿起蓝色方块"` | 读取真实机械臂与相机，打印限幅后的目标、计划步长、速度上限和航点时长。该模式没有运动调用 |
+| 5. 执行单轮 | `.\jarvis-arm.cmd --execute --joint-speed 1 --rounds 1 "拿起蓝色方块"` | 一次预热后重新观察，最多执行一个短航点及一次夹爪调整，然后结束。模型给出保持姿态时可以没有明显运动 |
+| 6. 连续试抓 | `.\jarvis-arm.cmd --execute --joint-speed 1 "拿起蓝色方块"` | 每轮根据最新观测重新推理，默认最多 80 轮。看到蓝块被夹住并离开桌面后按 Ctrl+C 结束并记录结果 |
+
+也可仅输入 `.\jarvis-arm.cmd --execute --joint-speed 1`，再在提示处输入指令。程序原样传入中文；训练集中「拿起蓝色方块」有 7 条示范，适合先复现。要测试指令泛化，可以在相同布局下另试「把手臂移到蓝色方块那里并抓取」。程序没有自动识别抓取成功的模块，轮数用尽时需要现场判断。
+
+## 4. 慢速动作怎样生成
+
+模型输出 50 行，每行是 7 个绝对关节目标（弧度）和 1 个归一化夹爪位置。训练数据为 20 Hz。现场采用“动一小段、停稳、再观察”的方式，避免把 50 行一次性发给机械臂。
+
+1. 检查整个数组形状及数值，再检查前 10 行。前 10 行中任一关节与观测值相差超过 8°，或夹爪超出允许的轻微数值误差，整轮退出。8° 是原始预测的拒收阈值。
+2. 取第 10 行作为方向参考。假如七个关节里最大位移为 6°，就将七个关节的位移都乘以 1.5/6。例如 +6°、−4° 会变为 +1.5°、−1°。到发送前再读一次反馈，保证航点相对最新实测关节的位移也受限。
+3. 把目标角从弧度换成 Kortex 使用的度数，在每个关节的 `maximum_velocities` 字段写入速度上限，同时设置 `duration`。速度单位是 °/s，时长单位是秒。[Kinova AngularWaypoint 字段说明](https://github.com/Kinovarobotics/Kinova-kortex2_Gen3_G3L/blob/master/api_python/doc/markdown/messages/Base/AngularWaypoint.md)
+4. 调用 `ValidateWaypointList`。只有反馈通过后才调用 `ExecuteWaypointTrajectory`，等待结束通知并核对实测角度。夹爪随后用实测开合预测值近似位置目标，每轮最多改变全行程的 4%。夹爪位置限幅不等于夹持力控制。
+5. 停稳后等待一帧新的腕部画面，计入训练导出记录的 601 ms 接收延迟，再取顶视图和状态。执行模式在发送航点前拒收超过 3 秒的观测。这个时限约束**动作开始前**的信息新鲜度，航点本身可以运行 6 秒或 12 秒。
+
+| `--joint-speed` | 每关节请求速度上限 | 每个已发送关节航点的时长 | 每轮最大关节位移 |
+| --- | --- | --- | --- |
+| `2`（默认） | 2°/s | 3 秒 | 1.5° |
+| `1`（首次上机示例） | 1°/s | 6 秒 | 1.5° |
+| `0.5` | 0.5°/s | 12 秒 | 1.5° |
+
+支持 0.5 至 2 之间的小数，航点时长等于 6 除以设定速度。实际关节速度可能更低，每轮还包括取图、推理和状态读取。若最大关节差不超过 0.15°，程序跳过关节航点，但仍可根据反馈调整夹爪。
+
+## 5. Kinova 拒绝执行时怎么查
+
+| 看到的结果 | 含义和处理 |
+| --- | --- |
+| `Kortex 拒绝航点` | 看同一条日志中的位移、速度、时长和控制器原始错误。若错误指出速度或加速度不合适，用 `--joint-speed 0.5 --rounds 1` 重新预览后再做单轮测试。若提示位置限制、错误起点或模式，按错误检查关节姿态、设备状态和控制模式。失败的航点不会自动重发 |
+| `Kortex 中止了航点` 或等待超时 | 控制器已经收到运动请求。程序结束本轮并请求停止。先检查机械臂面板、障碍物和急停状态，保存当时的控制器错误 |
+| `预测超出本轮试运行范围` | 模型原始目标在前 10 步已超出契约。核对起始姿态、相机身份、观察角度和关节单位。此时降低 SDK 速度不能修正原始预测 |
+| `预测已过期` 或观测超过 3 秒 | 检查推理延迟、网络和相机帧龄。程序丢弃迟到结果，下一次试跑重新取图 |
+| `AutoDL needs a visible BF16 CUDA GPU` | 用 `--check` 查看设备状态，再在 AutoDL 控制台确认启动模式；`--sample` 可独立检查输入预处理 |
+| 找不到 Astra、腕部断流或分辨率不对 | 关闭其他取流程序，确认两路为 640×480；用 `--top "设备名称"` 或 `--wrist "rtsp://机械臂IP/color"` 指定现场设备 |
+| 机械臂连接失败或未处于可执行状态 | 默认 IP 为 `192.168.1.10`、用户名为 `admin`。可用 `--ip` 和 `--username` 修改。用已验证的 Kortex 环境检查网线、登录与设备状态 |
+
+Ctrl+C 会退出试跑；进入运动阶段后，程序在退出时请求 Kortex Stop。失联时控制器可能先完成已经接收的短航点。紧急情况使用现场实体急停。记录一次失败时，请保留指令、轮次、速度设置、完整错误和当时桌面布局，这些信息可以区分模型预测、网络时效与控制器拒绝。
+
+## 6. 维护与交接
+
+| 文件 | 在哪里使用 | 负责什么 |
+| --- | --- | --- |
+| `jarvis-arm.cmd` | Windows | 选择 Kortex Python，处理 `--setup`，启动 `python -m pi05_arm` |
+| `pi05_arm/__main__.py` | Windows | 解析指令与参数，建立 SSH 会话，区分预览和执行，拒绝过期或错序的回复 |
+| `pi05_arm/cameras.py` | Windows | 采集 Astra 和腕部图像，按时间戳选择停稳后的帧 |
+| `pi05_arm/robot.py` | Windows | 状态单位转换，向量限幅，设置速度与时长，校验并下发关节及夹爪命令 |
+| `pi05_arm/cloud.py` | 云服务器 | 校验数据与 checkpoint、加载 LoRA、处理观测、返回动作块 |
+| `pi05_arm/tests/test_trial.py` | 开发机 | 使用模拟控制器测试限速、时效、拒收和夹爪行为；安装 Kortex SDK 后也检查真实 protobuf 消息 |
+
+SSH 上的每行请求是一个 JSON 对象，包含 `id`、`task`、`state`（8 个数）、`observation.images.top` 与 `observation.images.wrist`（Base64 JPEG）。响应包含相同的 `id` 和 `actions`。模型日志走 stderr；stdout 只传协议消息。关节角在进入模型前按训练参考角展开，夹爪实测百分比除以 100 转为 0–1。
+
+团队现有云端根目录是 `/root/autodl-tmp/jarvis`。启动器执行 `lerobot/.venv/bin/python -u instruction_arm/cloud.py`，读取 `jarvis_pi05_lora/verify_dataset.py`、`datasets/lerobot_20261119_8tasks_225905` 和 `runs/pi05_lora_10000/checkpoints/010000/pretrained_model`。基础权重位置由 adapter 配置给出。只调整现场速度时更新 Windows 文件夹即可。若更新云端 Python 入口，可从本文件夹执行以下命令（使用上文配置好的 SSH 环境变量），随后运行 `--check` 和 `--smoke`。
+
+```powershell
+scp -P $env:JARVIS_SSH_PORT .\pi05_arm\cloud.py "${env:JARVIS_SSH_HOST}:/root/autodl-tmp/jarvis/instruction_arm/cloud.py"
+```
+
+测试在本文件夹内执行。若已设置 `JARVIS_KORTEX_PYTHON`，可运行以下命令；未设置时将第一项替换成对应解释器路径。用例中的控制器是模拟对象，不会登录设备。
+
+```powershell
+& $env:JARVIS_KORTEX_PYTHON -m unittest discover -s pi05_arm/tests -v
+```

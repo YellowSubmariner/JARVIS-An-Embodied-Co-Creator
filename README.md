@@ -6,7 +6,7 @@ An Embodied Agent for Collaborative Tabletop Creation and Local Editing.
 
 工程导论课程项目，计划利用 **Kinova 7 自由度机械臂**，让用户通过自然语言与机械臂共同修改桌面积木作品。例如：“把屋顶的三块积木换成蓝色，窗户保持不变。”系统需要记住已完成的步骤、保留人工修改，并根据实际执行结果接续任务。
 
-当前仓库用于维护项目方案与协作文档，完整共创系统的功能和阶段仍为实施与验收目标；已发布的现场辅助软件见下方“辅助软件”部分。模型选型、真机接入和实际表现以代码与测试记录为准。
+仓库包含项目方案、Harness 和单指令试跑程序。团队已完成 π0.5 LoRA 微调；2026-11-30 已接通云端输入预处理，新增 Windows 低速执行端。蓝色方块抓取效果待现场验证。
 
 **当前路线（2026-11-17）：团队分两组并行推进——微调组负责数据采集与 π0.5（LeRobot PyTorch＋LoRA）微调及云端/4090 推理服务；Harness 组负责可交互、工具调用与三层 Memory 维护的智能体框架（见 [`harness/`](harness/README.md)，当前已接入 DeepSeek-V4.1-Flash / `deepseek-flash` 并通过 Mock 闭环验证）。**
 
@@ -16,7 +16,7 @@ An Embodied Agent for Collaborative Tabletop Creation and Local Editing.
 
 ### 1. Physical Agent Harness（`harness/`）
 
-负责自然语言交互、工具门控、计划校验/确认、三层结构化 Memory（核验场景快照、保护区、事件历史与用户笔记）以及执行核验。当前先以 `MockTable` / `MockArm` 跑通人工改积木检测、自动保护、冲突询问与抓空重试闭环，待微调组交付云端/4090 π0.5 推理接口后通过 `Pi05RemoteArm` 接入真机。
+负责自然语言交互、工具门控、计划校验/确认、三层结构化 Memory（核验场景快照、保护区、事件历史与用户笔记）以及执行核验。当前先以 `MockTable` / `MockArm` 跑通人工改积木检测、自动保护、冲突询问与抓空重试闭环，后续可通过 `Pi05RemoteArm` 对接下方独立的单指令试跑程序。
 
 - **使用说明与离线测试：** [`harness/README.md`](harness/README.md)
 - **快速体验：** 在 `harness/` 目录下运行 `python3 -m jarvis_harness --layout house_a`
@@ -29,6 +29,16 @@ An Embodied Agent for Collaborative Tabletop Creation and Local Editing.
 - **Windows 下载：** [v0.1.0 发布页](https://github.com/YellowSubmariner/JARVIS-Robot-Console/releases/tag/v0.1.0)，完整解压后运行 `JARVIS_Robot_Console.exe`。
 
 当前版本用于视频监看和现场联调，机械臂运动控制、坐标标定与 VLA 执行仍需分别接入和验收。腕部视觉模块已重新被设备列表识别，视频画面仍待验收。
+
+### 3. 用微调后的 π0.5 低速试抓积木
+
+在连接 Kinova 的 Windows 电脑上解压[独立试跑包](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-trial-v0.1.0/jarvis-arm-windows.zip)，或复制仓库中的 [pi05_trial 文件夹](pi05_trial/)。输入“拿起蓝色方块”后，云端 π0.5 根据双相机与关节反馈预测动作，Windows 用 Kortex SDK 逐个执行短航点。请先按[现场试跑 README](pi05_trial/README.md) 配置 SSH、验证模型并预览现场目标。
+
+在该文件夹的 PowerShell 中，首次运动用以下单轮命令。每关节速度上限为 1°/s，整轮每个关节最多移动 1.5°，关节航点时长为 6 秒。确认运动方向后可以去掉 `--rounds 1` 再试完整抓取。
+
+```powershell
+.\jarvis-arm.cmd --execute --joint-speed 1 --rounds 1 "拿起蓝色方块"
+```
 
 ## 技术路线
 

@@ -1,0 +1,148 @@
+"""Regression tests for stale predictions, target units, aborts and dry runs."""
+import math
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from pi05_arm.__main__ import run
+from pi05_arm.robot import measured_state, target_for, waypoint_duration, Robot
+
+STATE = [math.radians(x) for x in (0, 340, 180, 214, 0, 310, 90)] + [0.3]
+
+
+def actions():
+    return [STATE.copy() for _ in range(50)]
+
+
+class TrialTest(unittest.TestCase):
+    def test_circular_feedback_and_gripper(self):
+        part = dict(fault_bank_a=0, fault_bank_b=0)
+        grip = SimpleNamespace(**part, motor=[SimpleNamespace(position=30)])
+        f = SimpleNamespace(base=SimpleNamespace(**part), interconnect=SimpleNamespace(**part, gripper_feedback=grip),
+                            actuators=[SimpleNamespace(position=x, **part) for x in (359, 1, 180, 214, 0, 310, 90)])
+        state = measured_state(f)
+        self.assertAlmostEqual(math.degrees(state[0]), -1)
+        self.assertAlmostEqual(math.degrees(state[1]), 361)
+        self.assertAlmostEqual(state[-1], 0.3)
+        grip.fault_bank_b = 1
+        with self.assertRaises(RuntimeError):
+            measured_state(f)
+
+    def test_reject_bad_prefix_and_malformed_chunk(self):
+        for value in [math.nan, STATE[0] + math.tau, math.radians(9)]:
+            chunk = actions()
+            chunk[3][0] = value
+            with self.assertRaises(ValueError):
+                target_for(chunk, STATE)
+        with self.assertRaises(ValueError):
+            target_for(actions()[:49], STATE)
+
+    def test_short_horizon_and_grip_rate(self):
+        chunk = actions()
+        chunk[9][0], chunk[9][1], chunk[9][-1] = math.radians(6), STATE[1] - math.radians(4), 1.01
+        target = target_for(chunk, STATE)
+        self.assertAlmostEqual(math.degrees(target[0]), 1.5)
+        self.assertAlmostEqual(math.degrees(target[1] - STATE[1]), -1.0)
+        self.assertAlmostEqual(target[-1], 0.34)
+
+    def test_duration_and_speed_range(self):
+        for speed, duration in [(2, 3), (1, 6), (0.5, 12)]:
+            self.assertEqual(waypoint_duration(speed), duration)
+        for speed in [0.4, 2.1, math.nan, math.inf]:
+            with self.assertRaises(ValueError):
+                waypoint_duration(speed)
+
+    @patch("pi05_arm.cameras.observe")
+    def test_preview_and_stale_response_never_move(self, observe):
+        robot = Mock()
+        observe.return_value = ({"state": STATE}, time.monotonic() - 5)
+        predict = Mock(return_value=actions())
+        run("拿起蓝色方块", robot, (), predict, False, 2)
+        with self.assertRaises(TimeoutError):
+            run("拿起蓝色方块", robot, (), predict, True, 2)
+        robot.move.assert_not_called()
+        robot.stop.assert_not_called()
+
+    @patch("pi05_arm.cameras.observe")
+    def test_new_observation_after_every_target_and_stop_on_error(self, observe):
+        robot = Mock()
+        observe.side_effect = lambda *_: ({"state": STATE}, time.monotonic())
+        predict = Mock(side_effect=[actions(), actions(), ConnectionError()])
+        with self.assertRaises(ConnectionError):
+            run("拿起蓝色方块", robot, (), predict, True, 2)
+        self.assertEqual(observe.call_count, 3)
+        robot.move.assert_called_once()
+        robot.stop.assert_called_once()
+
+
+try:
+    from kortex_api.autogen.messages import Base_pb2 as B
+except ImportError:
+    B = None
+
+
+@unittest.skipIf(B is None, "requires the team's Kortex SDK")
+class KortexTest(unittest.TestCase):
+    def exercise(self, event):
+        base = Mock()
+        base.ValidateWaypointList.return_value = B.WaypointValidationReport()
+        robot = Robot(base, None, B, object())
+        target = STATE.copy()
+        target[0], target[-1] = math.radians(-1.5), 0.4
+        # The arm drifted +0.4° since observation. The actual command may only move
+        # 1.5° from its latest feedback. Grip must also use the post-waypoint reading.
+        current = STATE.copy()
+        current[0] = math.radians(0.4)
+        arrived = STATE.copy()
+        arrived[0], arrived[-1] = math.radians(-1.1), 0.28
+        robot.state = Mock(side_effect=[current, arrived])
+
+        def subscribe(callback, *_args, **_kwargs):
+            self.notify = callback
+            return 42
+
+        def execute(trajectory, **_kwargs):
+            self.assertAlmostEqual(trajectory.waypoints[0].angular_waypoint.angles[0], 358.9, places=4)
+            self.assertEqual(list(trajectory.waypoints[0].angular_waypoint.maximum_velocities), [1] * 7)
+            self.assertEqual(trajectory.waypoints[0].angular_waypoint.duration, 6)
+            n = B.ActionNotification(action_event=event)
+            n.handle.action_type = B.EXECUTE_WAYPOINT_LIST
+            self.notify(n)
+
+        base.OnNotificationActionTopic.side_effect = subscribe
+        base.ExecuteWaypointTrajectory.side_effect = execute
+        if event == B.ACTION_ABORT:
+            with self.assertRaises(RuntimeError):
+                robot.move(target, STATE, time.monotonic() + 3, speed=1)
+            base.SendGripperCommand.assert_not_called()
+        else:
+            robot.move(target, STATE, time.monotonic() + 3, speed=1)
+            cmd = base.SendGripperCommand.call_args.args[0]
+            self.assertEqual(cmd.mode, B.GRIPPER_POSITION)
+            self.assertAlmostEqual(cmd.gripper.finger[0].value, 0.32)
+        base.Unsubscribe.assert_called_once()
+
+    def test_controller_rejection_never_dispatches(self):
+        base = Mock()
+        report = B.WaypointValidationReport()
+        report.trajectory_error_report.trajectory_error_elements.add(
+            error_type=B.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_SPEED)
+        base.ValidateWaypointList.return_value = report
+        robot = Robot(base, None, B, object())
+        robot.state = Mock(return_value=STATE)
+        target = STATE.copy()
+        target[0] = math.radians(1)
+        with self.assertRaisesRegex(RuntimeError, "INVALID_JOINT_SPEED"):
+            robot.move(target, STATE, time.monotonic() + 3)
+        base.ExecuteWaypointTrajectory.assert_not_called()
+        base.SendGripperCommand.assert_not_called()
+        point = base.ValidateWaypointList.call_args.args[0].waypoints[0].angular_waypoint
+        self.assertEqual(list(point.maximum_velocities), [2] * 7)
+        self.assertEqual(point.duration, 3)
+
+    def test_kortex_endpoint_and_grip(self):
+        self.exercise(B.ACTION_END)
+
+    def test_aborted_waypoint_skips_grip(self):
+        self.exercise(B.ACTION_ABORT)

@@ -1,6 +1,6 @@
 # JARVIS 文档导航
 
-更新日期：2026-11-07。当前模型路线为 **π0.5＋LeRobot PyTorch LoRA**。本目录按“项目方案—实施总览—具体操作—任务验收”分工，保留已有文件路径，减少重复维护。
+更新日期：2026-11-30。当前模型路线为 **π0.5＋LeRobot PyTorch LoRA**。本目录按“项目方案—实施总览—具体操作—任务验收”分工，保留已有文件路径，减少重复维护。
 
 ## 按当前任务选择入口
 
@@ -8,6 +8,7 @@
 | --- | --- |
 | 快速了解项目与当前条件 | [仓库 README](../README.md) |
 | 阅读正式开题报告（Final PDF） | [Project JARVIS 开题报告](Project_JARVIS_Opening_Report_Final.pdf) |
+| 在 Windows 用 π0.5 低速试抓蓝色方块、排查 Kortex 拒绝航点 | [单指令试跑操作与交接](../pi05_trial/README.md) |
 | 运行或对接智能体 Harness 框架 | [JARVIS Harness 说明](../harness/README.md) |
 | 理解 JARVIS、Agent、Harness 和 ScenePatch 的设计 | [Background：项目方案](Background.md) |
 | 撰写开题报告的背景叙事与产品愿景 | [赛博造物：为人的想象构建第二具身体](Project_JARVIS_赛博造物_背景叙事.md) |
@@ -37,7 +38,7 @@
 
 ## 当前状态与历史版本
 
-选择 π0.5 是团队当前实验路线，不表示它已在这台 Kinova 上完成训练或推理。已有控制或遥操作可取放属于团队报告，仍要检查程序并接入日志。相机监看、同步录制、VLA 推理和真机任务成功是不同验收项。
+团队已完成 π0.5 LoRA 微调，单指令程序默认使用第 10,000 步的 checkpoint。云端已验证实际样本的输入预处理，低速执行端已通过模拟控制器测试。GPU 完整推理与这版程序的真机抓取效果待验收。
 
 旧指南曾以 SmolVLA 为首选；完整版本可查看 [2026-11-05 提交中的实施指南](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/blob/47ba6021e7e5f000aaf2da2c531426b00ab75717/docs/JARVIS_零基础实施训练与部署指南.md)。历史保留在 Git 中，不另复制多份容易被误用的现行文档。
 
