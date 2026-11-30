@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from .robot import MAX_SPEED_DPS, MIN_SPEED_DPS, connect, difference_deg, target_for, waypoint_duration
+from .robot import MAX_SPEED_DPS, MIN_SPEED_DPS, WINDOW, connect, difference_deg, target_for, waypoint_duration
 
 REMOTE = "/root/autodl-tmp/jarvis"
 DEFAULT_HOST = "jarvis-gpu"
@@ -25,6 +25,8 @@ def ssh_command(args, mode):
 
 @contextmanager
 def policy_session(args):
+    started = time.monotonic()
+    print("正在建立 SSH 会话、导入推理环境并加载 LoRA…", flush=True)
     proc = subprocess.Popen(ssh_command(args, "serve"), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     lines = Queue()
 
@@ -62,7 +64,7 @@ def policy_session(args):
         handshake = receive(240)
         if handshake.get("version") != 1 or handshake.get("ready") is not True:
             raise ValueError("云端策略未就绪")
-        print("已加载 LoRA:", handshake["checkpoint"], flush=True)
+        print(f"SSH 启动至模型就绪 {time.monotonic()-started:.2f}s | {handshake['checkpoint']}", flush=True)
         yield predict
     finally:
         proc.stdin.close()
@@ -74,29 +76,50 @@ def policy_session(args):
         proc.stdout.close()
 
 
-def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS):
+def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, reach=False, preview_first=False):
     from .cameras import observe
 
+    def propose(seq, timeout):
+        start = time.monotonic()
+        sample, observed_at = observe(robot, feeds, task)
+        sent = time.monotonic()
+        actions = predict(sample, seq, timeout)
+        received = time.monotonic()
+        origin = sample["state"]
+        target = target_for(actions, origin, reach=reach)
+        distance = difference_deg(origin, target)
+        raw = actions[WINDOW - 1]
+        duration = waypoint_duration(speed, distance if reach else None)
+        print(f"第 {seq} 轮 | 取图/停稳 {sent-start:.2f}s | 推理往返 {received-sent:.2f}s | "
+              f"观测年龄 {received-observed_at:.2f}s | 第{WINDOW}步原始 {difference_deg(origin, raw):.2f}°"
+              f" → 计划 {distance:.2f}° | 第50步原始 {difference_deg(origin, actions[-1]):.2f}°（仅诊断）"
+              f" | 夹爪 实测 {origin[-1]:.2%} → 原始 {raw[-1]:.2%} → 计划 {target[-1]:.2%}"
+              f" | 速度上限 {speed:g}°/s | 航点预算 {duration:.2f}s", flush=True)
+        print("目标(rad, 夹爪0–1): " + " ".join(f"{v:.3f}" for v in target), flush=True)
+        return target, origin, observed_at
+
     if execute:
-        sample, _ = observe(robot, feeds, task)
-        predict(sample, 0, 90)  # Warm up on fresh images before timing the next observation.
+        print("正在用现场图像预热，首次预测仅用于预览。", flush=True)
+        if preview_first:
+            propose(0, 90)
+            if input("确认现场可运动后输入 执行，其他输入退出：").strip() != "执行":
+                return
+        else:
+            sample, _ = observe(robot, feeds, task)
+            started = time.monotonic()
+            predict(sample, 0, 90)
+            print(f"预热推理往返 {time.monotonic()-started:.2f}s", flush=True)
     moving = False
     try:
         for n in range(1, rounds + 1 if execute else 2):
-            sample, observed_at = observe(robot, feeds, task)
-            actions = predict(sample, n, 5 if execute else 90)
-            target = target_for(actions, sample["state"])
-            distance = difference_deg(sample["state"], target)
-            duration = waypoint_duration(speed)
-            age = time.monotonic() - observed_at
-            print(f"第 {n} 轮 | 观测至返回 {age:.2f}s | 最大步长 {distance:.2f}° | "
-                  f"速度上限 {speed:g}°/s | 航点预算 {duration:.2f}s | 目标(rad, 夹爪0–1) "
-                  + " ".join(f"{v:.3f}" for v in target), flush=True)
+            target, origin, observed_at = propose(n, 5 if execute else 90)
             if execute:
-                if age > 3:
+                if time.monotonic() > observed_at + 3:
                     raise TimeoutError("观测已超过 3 秒，本轮停止")
                 moving = True
-                robot.move(target, sample["state"], observed_at + 3, speed)
+                started = time.monotonic()
+                robot.move(target, origin, observed_at + 3, speed, reach=reach)
+                print(f"执行与到位反馈 {time.monotonic()-started:.2f}s", flush=True)
         if execute:
             print("已达到轮数上限。请根据积木是否被夹起并离开桌面判定结果。")
     finally:
@@ -113,6 +136,8 @@ def main():
                             ("sample", "用真实验证帧检查 CPU 预处理"),
                             ("smoke", "用真实验证帧做一次 GPU 推理")]:
         group.add_argument("--" + name, dest="mode", action="store_const", const=name, help=help_text)
+    parser.add_argument("--reach", action="store_true", help="按实际位移分配航点时长，单轮最多 4°")
+    parser.add_argument("--preview-first", action="store_true", help="同一次模型加载先预览，现场确认后重新取图执行")
     parser.add_argument("--rounds", default=80, type=int, help="真机最多执行的短航点轮数，默认 80")
     parser.add_argument("--joint-speed", type=float, default=MAX_SPEED_DPS, metavar="DEG/S",
                         help="每关节最大速度（0.5–2 °/s），默认 2，首轮可用 1")
@@ -123,6 +148,8 @@ def main():
     parser.add_argument("--top", default="Astra Pro HD Camera", help="Windows 顶视相机设备名")
     parser.add_argument("--wrist", help="腕部 RTSP，默认使用机械臂 IP 的 /color")
     args = parser.parse_args()
+    if args.preview_first and not args.execute:
+        parser.error("--preview-first 需配合 --execute")
     if not MIN_SPEED_DPS <= args.joint_speed <= MAX_SPEED_DPS:
         parser.error(f"--joint-speed 范围为 {MIN_SPEED_DPS}–{MAX_SPEED_DPS} °/s")
     invalid_port = args.port is not None and not 1 <= args.port <= 65535
@@ -141,7 +168,8 @@ def main():
         pw = os.environ.get("JARVIS_KORTEX_PASSWORD") or getpass.getpass("现场 Kortex 密码：")
         with cameras(args.top, args.wrist or f"rtsp://{args.ip}/color") as feeds:
             with connect(args.ip, args.username, pw) as robot:
-                run(task, robot, feeds, predict, args.execute, args.rounds, args.joint_speed)
+                run(task, robot, feeds, predict, args.execute, args.rounds, args.joint_speed,
+                    reach=args.reach, preview_first=args.preview_first)
     return 0
 
 

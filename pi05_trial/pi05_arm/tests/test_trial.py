@@ -5,8 +5,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from blue_replay import windows
 from pi05_arm.__main__ import run
-from pi05_arm.robot import measured_state, target_for, waypoint_duration, Robot
+from pi05_arm.robot import ArmInMotion, measured_state, target_for, waypoint_duration, Robot
 
 STATE = [math.radians(x) for x in (0, 340, 180, 214, 0, 310, 90)] + [0.3]
 
@@ -46,12 +47,65 @@ class TrialTest(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(target[1] - STATE[1]), -1.0)
         self.assertAlmostEqual(target[-1], 0.34)
 
+    def test_replay_uses_tenth_label_in_the_same_episode(self):
+        rows = []
+        for i in range(22):
+            goal = STATE.copy()
+            if i == 14:
+                goal[1] += math.radians(4)
+            if i == 18:
+                goal[-1] += 0.2
+            rows.append(dict(frame_index=i, action=goal, **{"observation.state": STATE}))
+        result = windows(rows[::-1])
+        self.assertEqual([r["frame_index"] for _, r, _ in result], [0, 5, 9])
+        self.assertEqual(result[1][2], rows[14]["action"])
+        with self.assertRaisesRegex(ValueError, "缺帧"):
+            windows(rows[:4] + rows[5:])
+
     def test_duration_and_speed_range(self):
         for speed, duration in [(2, 3), (1, 6), (0.5, 12)]:
             self.assertEqual(waypoint_duration(speed), duration)
         for speed in [0.4, 2.1, math.nan, math.inf]:
             with self.assertRaises(ValueError):
                 waypoint_duration(speed)
+
+    def test_reach_displacement_and_duration(self):
+        chunk = actions()
+        chunk[9][0] = math.radians(6)
+        chunk[9][1] -= math.radians(3)
+        goal = target_for(chunk, STATE, reach=True)
+        self.assertAlmostEqual(math.degrees(goal[0]), 4)
+        self.assertAlmostEqual(math.degrees(goal[1] - STATE[1]), -2)
+        self.assertEqual(waypoint_duration(1, 4), 8)
+        chunk[9][0], chunk[9][1] = math.radians(0.2), STATE[1]
+        self.assertAlmostEqual(math.degrees(target_for(chunk, STATE, reach=True)[0]), 0.2)
+        self.assertEqual(waypoint_duration(1, 0.2), 1)
+        chunk[3][1] -= math.radians(9)
+        with self.assertRaises(ValueError):
+            target_for(chunk, STATE, reach=True)
+
+    @patch("builtins.input", return_value="执行")
+    @patch("pi05_arm.cameras.observe")
+    def test_preview_execution_uses_fresh_observation(self, observe, _input):
+        robot = Mock()
+        observe.side_effect = lambda *_: ({"state": STATE.copy()}, time.monotonic())
+        first, second = actions(), actions()
+        first[9][0], second[9][0] = math.radians(-4), math.radians(6)
+        predict = Mock(side_effect=[first, second])
+        run("拿起蓝色方块", robot, (), predict, True, 1, 1, reach=True, preview_first=True)
+        self.assertEqual(observe.call_count, 2)
+        self.assertEqual([args.args[1] for args in predict.call_args_list], [0, 1])
+        robot.move.assert_called_once()
+        self.assertAlmostEqual(math.degrees(robot.move.call_args.args[0][0]), 4)
+        self.assertTrue(robot.move.call_args.kwargs["reach"])
+
+    @patch("builtins.input", return_value="")
+    @patch("pi05_arm.cameras.observe")
+    def test_preview_cancel(self, observe, _input):
+        robot = Mock()
+        observe.return_value = ({"state": STATE.copy()}, time.monotonic())
+        run("拿起蓝色方块", robot, (), Mock(return_value=actions()), True, 1, preview_first=True)
+        robot.move.assert_not_called()
 
     @patch("pi05_arm.cameras.observe")
     def test_preview_and_stale_response_never_move(self, observe):
@@ -96,7 +150,7 @@ class KortexTest(unittest.TestCase):
         current[0] = math.radians(0.4)
         arrived = STATE.copy()
         arrived[0], arrived[-1] = math.radians(-1.1), 0.28
-        robot.state = Mock(side_effect=[current, arrived])
+        robot.state = Mock(side_effect=[current, ArmInMotion(), arrived, arrived, arrived])
 
         def subscribe(callback, *_args, **_kwargs):
             self.notify = callback
@@ -140,6 +194,31 @@ class KortexTest(unittest.TestCase):
         point = base.ValidateWaypointList.call_args.args[0].waypoints[0].angular_waypoint
         self.assertEqual(list(point.maximum_velocities), [2] * 7)
         self.assertEqual(point.duration, 3)
+
+    @patch("pi05_arm.robot.time.sleep")
+    @patch("pi05_arm.robot.time.monotonic", side_effect=[0, 0, 0.1, 0.2, 1.6])
+    def test_transient_ready_does_not_complete_settling(self, _clock, _sleep):
+        robot = Robot(Mock(), None, B, object())
+        robot.state = Mock(side_effect=[STATE, ArmInMotion(), STATE])
+        with self.assertRaises(TimeoutError):
+            robot.settled_state()
+
+    def test_reach_wire_limit_after_drift(self):
+        base = Mock()
+        report = B.WaypointValidationReport()
+        report.trajectory_error_report.trajectory_error_elements.add(error_type=B.TRAJECTORY_ERROR_TYPE_INVALID_DURATION)
+        base.ValidateWaypointList.return_value = report
+        robot = Robot(base, None, B, object())
+        current, target = STATE.copy(), STATE.copy()
+        current[0], target[0] = math.radians(-0.4), math.radians(4)
+        robot.state = Mock(return_value=current)
+        with self.assertRaisesRegex(RuntimeError, "INVALID_DURATION"):
+            robot.move(target, STATE, time.monotonic() + 3, speed=1, reach=True)
+        point = base.ValidateWaypointList.call_args.args[0].waypoints[0].angular_waypoint
+        self.assertAlmostEqual(point.angles[0], 3.6, places=5)
+        self.assertEqual(point.duration, 8)
+        self.assertEqual(list(point.maximum_velocities), [1] * 7)
+        base.ExecuteWaypointTrajectory.assert_not_called()
 
     def test_kortex_endpoint_and_grip(self):
         self.exercise(B.ACTION_END)
