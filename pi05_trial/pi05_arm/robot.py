@@ -58,16 +58,23 @@ def waypoint_duration(speed, distance=None):
     return MIN_DURATION_S * MAX_SPEED_DPS / speed
 
 
-def target_for(actions, measured, *, reach=False):
+def target_for(actions, measured, *, reach=False, horizon=WINDOW):
+    if horizon not in (5, 10):
+        raise ValueError("动作窗口只支持 5 或 10 步")
     if not isinstance(actions, list) or len(actions) != 50 or any(
         not isinstance(a, list) or len(a) != 8 or
         not all(type(x) in (int, float) and math.isfinite(x) for x in a) for a in actions
     ):
         raise ValueError("云端动作应为 50 × 8 个有限数值")
-    for action in actions[:WINDOW]:
-        if difference_deg(action, measured) > MAX_RAW_DEG or not -0.05 <= action[7] <= 1.05:
-            raise ValueError("预测超出本轮试运行范围（8° / 夹爪 0–1，允许 0.05 数值偏差）")
-    return limited_target(actions[WINDOW - 1], measured, reach=reach)
+    for step, action in enumerate(actions[:horizon], 1):
+        for axis, (actual, goal) in enumerate(zip(measured[:7], action[:7]), 1):
+            delta = math.degrees(goal - actual)
+            if abs(delta) > MAX_RAW_DEG:
+                raise ValueError(f"第{step}步 J{axis} 越界：实测 {math.degrees(actual):.2f}°，"
+                                 f"预测 {math.degrees(goal):.2f}°，偏差 {delta:+.2f}°，限值 ±{MAX_RAW_DEG:g}°")
+        if not -0.05 <= action[7] <= 1.05:
+            raise ValueError(f"第{step}步夹爪越界：预测 {action[7]:.4f}，允许范围 [-0.05, 1.05]")
+    return limited_target(actions[horizon - 1], measured, reach=reach)
 
 
 def check_cancel(event):

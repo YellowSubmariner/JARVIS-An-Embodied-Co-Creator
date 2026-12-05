@@ -89,7 +89,7 @@ def policy_session(args, *, cancel=None, log=print):
 
 
 def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, reach=False, preview_first=False,
-        confirm=None, cancel=None, log=print, show_observation=None, show_plan=None):
+        confirm=None, cancel=None, log=print, show_observation=None, show_plan=None, horizon=WINDOW):
     from .cameras import observe
 
     def propose(seq, timeout):
@@ -103,14 +103,17 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
         actions = predict(sample, seq, timeout)
         received = time.monotonic()
         origin = sample["state"]
-        target = target_for(actions, origin, reach=reach)
+        try:
+            target = target_for(actions, origin, reach=reach, horizon=horizon)
+        except ValueError as exc:
+            raise ValueError(f"第 {seq} 轮，{horizon}步窗口拒收：{exc}") from exc
         distance = difference_deg(origin, target)
         if seq == 0 and show_plan:
             show_plan(distance, origin[-1], target[-1])
-        raw = actions[WINDOW - 1]
+        raw = actions[horizon - 1]
         duration = waypoint_duration(speed, distance if reach else None)
         log(f"第 {seq} 轮 | 取图/停稳 {sent-start:.2f}s | 推理往返 {received-sent:.2f}s | "
-              f"观测年龄 {received-observed_at:.2f}s | 第{WINDOW}步原始 {difference_deg(origin, raw):.2f}°"
+              f"观测年龄 {received-observed_at:.2f}s | 第{horizon}步原始 {difference_deg(origin, raw):.2f}°"
               f" → 计划 {distance:.2f}° | 第50步原始 {difference_deg(origin, actions[-1]):.2f}°（仅诊断）"
               f" | 夹爪 实测 {origin[-1]:.2%} → 原始 {raw[-1]:.2%} → 计划 {target[-1]:.2%}"
               f" | 速度上限 {speed:g}°/s | 航点预算 {duration:.2f}s", flush=True)
@@ -159,6 +162,7 @@ def main():
         group.add_argument("--" + name, dest="mode", action="store_const", const=name, help=help_text)
     parser.add_argument("--reach", action="store_true", help="按实际位移分配航点时长，单轮最多 4°")
     parser.add_argument("--preview-first", action="store_true", help="同一次模型加载先预览，现场确认后重新取图执行")
+    parser.add_argument("--horizon", choices=(5, 10), type=int, default=WINDOW, help="预测检查与取目标使用同一窗口，五步为试验选项")
     parser.add_argument("--rounds", default=80, type=int, help="真机最多执行的短航点轮数，默认 80")
     parser.add_argument("--joint-speed", type=float, default=MAX_SPEED_DPS, metavar="DEG/S",
                         help="每关节最大速度（0.5–2 °/s），默认 2，首轮可用 1")
@@ -190,7 +194,7 @@ def main():
         with cameras(args.top, args.wrist or f"rtsp://{args.ip}/color") as feeds:
             with connect(args.ip, args.username, pw) as robot:
                 run(task, robot, feeds, predict, args.execute, args.rounds, args.joint_speed,
-                    reach=args.reach, preview_first=args.preview_first)
+                    reach=args.reach, preview_first=args.preview_first, horizon=args.horizon)
     return 0
 
 

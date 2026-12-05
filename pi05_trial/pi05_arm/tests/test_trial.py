@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from blue_replay import windows
+from blue_replay import compare_episode, windows
 from pi05_arm.__main__ import run
 from pi05_arm.robot import ArmInMotion, measured_state, target_for, waypoint_duration, Robot
 
@@ -61,6 +61,48 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(result[1][2], rows[14]["action"])
         with self.assertRaisesRegex(ValueError, "缺帧"):
             windows(rows[:4] + rows[5:])
+
+    def test_window_checks_prefix_and_chooses_matching_endpoint(self):
+        chunk = actions()
+        chunk[4][0] = math.radians(0.7)
+        chunk[5][1] += math.radians(9)
+        self.assertAlmostEqual(math.degrees(target_for(chunk, STATE, horizon=5)[0]), 0.7)
+        with self.assertRaisesRegex(ValueError, "第6步 J2"):
+            target_for(chunk, STATE)
+        chunk[2][7] = 1.08
+        with self.assertRaisesRegex(ValueError, "第3步夹爪"):
+            target_for(chunk, STATE, horizon=5)
+        chunk[49][0] = math.nan
+        with self.assertRaises(ValueError):
+            target_for(chunk, STATE, horizon=5)
+
+    def test_paired_denominator_and_grip_timing(self):
+        rows = []
+        for i in range(26):
+            state = STATE.copy()
+            state[-1] += 0.2 if i >= 13 else 0
+            goal = state.copy()
+            if i == 12:
+                goal[-1] += 0.2
+            rows.append(dict(frame_index=i, episode_index=0, **{"observation.state":state, "action":goal}))
+        def predict(row):
+            frame = row["frame_index"]
+            chunk = actions()
+            chunk[7][1] += math.radians(12)
+            for idx, action in enumerate(chunk):
+                if frame + idx + 1 >= 15:
+                    action[-1] += 0.2
+            return chunk
+        model = Mock(side_effect=predict)
+        records = []
+        stats = compare_episode(rows, model, lambda **r: records.append(r))
+        self.assertEqual(model.call_count, 17)
+        self.assertEqual(stats[5]["paired"], stats[10]["paired"])
+        self.assertEqual(stats[5]["model_joint"], 0)
+        self.assertEqual(stats[10]["model_joint"], 17)
+        eps = [r for r in records if r["kind"] == "episode"]
+        self.assertEqual([r["all_labels"]["windows"] for r in eps], [22, 17])
+        self.assertEqual([r["onset_error_ms"] for r in eps], [100, 100])
 
     def test_duration_and_speed_range(self):
         for speed, duration in [(2, 3), (1, 6), (0.5, 12)]:
