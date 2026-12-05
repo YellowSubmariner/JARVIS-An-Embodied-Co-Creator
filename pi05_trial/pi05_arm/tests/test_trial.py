@@ -262,6 +262,83 @@ class KortexTest(unittest.TestCase):
         self.assertEqual(list(point.maximum_velocities), [1] * 7)
         base.ExecuteWaypointTrajectory.assert_not_called()
 
+    def test_signed_limit_revalidates_and_only_executes_accepted_point(self):
+        base = Mock()
+        robot = Robot(base, None, B, object())
+        current = STATE.copy()
+        current[3] = math.radians(214.0)  # -146°, a synthetic in-range starting pose
+        target = current.copy()
+        target[3], target[-1] = math.radians(211.81078), 0.34
+        expected = (math.degrees(current[3]) - 360 - 147.8231) / 2
+        arrived = current.copy()
+        arrived[3], arrived[-1] = math.radians(expected + 360), 0.28
+        robot.state = Mock(side_effect=[current, arrived, arrived, arrived])
+        inspected = []
+
+        def validate(traj, **_):
+            point = traj.waypoints[0].angular_waypoint
+            inspected.append((point.angles[3], point.duration))
+            report = B.WaypointValidationReport()
+            if len(inspected) == 1:
+                report.trajectory_error_report.trajectory_error_elements.add(
+                    error_type=B.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_POSITION, index=3,
+                    error_value=point.angles[3], min_value=-147.8231, max_value=147.8231)
+            return report
+
+        def subscribe(callback, *_args, **_kwargs):
+            self.notify = callback
+            return 42
+
+        def execute(traj, **_):
+            self.assertAlmostEqual(traj.waypoints[0].angular_waypoint.angles[3], expected, places=4)
+            event = B.ActionNotification(action_event=B.ACTION_END)
+            event.handle.action_type = B.EXECUTE_WAYPOINT_LIST
+            self.notify(event)
+
+        base.ValidateWaypointList.side_effect = validate
+        base.OnNotificationActionTopic.side_effect = subscribe
+        base.ExecuteWaypointTrajectory.side_effect = execute
+        robot.move(target, current, time.monotonic()+3, speed=1, reach=True)
+        self.assertEqual(len(inspected), 2)
+        self.assertAlmostEqual(inspected[0][0], -148.18922, places=4)
+        self.assertAlmostEqual(inspected[1][0], expected, places=4)
+        self.assertEqual(inspected[0][1], inspected[1][1])
+        base.ExecuteWaypointTrajectory.assert_called_once()
+        base.SendGripperCommand.assert_not_called()
+
+    def test_second_validation_failure_never_executes(self):
+        base = Mock()
+        robot = Robot(base, None, B, object())
+        current = STATE.copy()
+        current[3] = math.radians(214)
+        target = current.copy()
+        target[3] = math.radians(211.81078)
+        robot.state = Mock(return_value=current)
+        report = B.WaypointValidationReport()
+        report.trajectory_error_report.trajectory_error_elements.add(
+            error_type=B.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_POSITION, index=3,
+            error_value=-148.18922, min_value=-147.8231, max_value=147.8231)
+        base.ValidateWaypointList.return_value = report
+        with self.assertRaisesRegex(RuntimeError, "拒绝缩短后的航点"):
+            robot.move(target, current, time.monotonic() + 3, speed=1, reach=True)
+        self.assertEqual(base.ValidateWaypointList.call_count, 2)
+        base.ExecuteWaypointTrajectory.assert_not_called()
+        base.SendGripperCommand.assert_not_called()
+
+    def test_limit_correction_fails_closed(self):
+        from pi05_arm.robot import feasible_fraction
+        code = B.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_POSITION
+        e = B.TrajectoryErrorElement(error_type=code, index=3, min_value=-147.8231,
+                                    max_value=147.8231, error_value=-148.18922)
+        target = [0, 0, 0, -148.18922, 0, 0, 0]
+        start = [0, 0, 0, -146, 0, 0, 0]
+        self.assertIsNone(feasible_fraction([e], code, target, target))
+        e.error_value = 211.81078
+        self.assertIsNone(feasible_fraction([e], code, start, target))
+        e.error_value = target[3]
+        mixed = [e, B.TrajectoryErrorElement(error_type=B.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_SPEED)]
+        self.assertIsNone(feasible_fraction(mixed, code, start, target))
+
     def test_kortex_endpoint_and_grip(self):
         self.exercise(B.ACTION_END)
 
