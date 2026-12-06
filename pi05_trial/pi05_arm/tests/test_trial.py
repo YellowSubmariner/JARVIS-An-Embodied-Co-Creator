@@ -214,7 +214,7 @@ class KortexTest(unittest.TestCase):
         no_fault = dict(fault_bank_a=0, fault_bank_b=0)
         gripper = SimpleNamespace(**no_fault, motor=[SimpleNamespace(position=state[-1] * 100)])
         return SimpleNamespace(
-            base=SimpleNamespace(active_state=mode, **no_fault),
+            base=SimpleNamespace(active_state=mode, tool_pose_x=0., tool_pose_y=0., tool_pose_z=0.21, **no_fault),
             interconnect=SimpleNamespace(gripper_feedback=gripper, **no_fault),
             actuators=[SimpleNamespace(position=math.degrees(angle) % 360, velocity=0, **no_fault)
                        for angle in state[:7]],
@@ -328,15 +328,78 @@ class KortexTest(unittest.TestCase):
     def test_blue_approach_checks_intermediate_height_before_dispatch(self):
         base = Mock()
         base.ValidateWaypointList.return_value = B.WaypointValidationReport()
-        base.ComputeForwardKinematics.side_effect = [
-            SimpleNamespace(z=z) for z in (0.2145, 0.2415, 0.2145, 0.2145, 0.2415)
-        ]
+        # Every nonzero candidate dips outside at its first nonzero sample.
+        base.ComputeForwardKinematics.side_effect = lambda angles, **_: B.Pose(
+            z=0.2145 if angles.joint_angles[0].value == 0 else 0.2415)
         robot = Robot(base, None, B, object())
         robot.state = Mock(return_value=STATE)
         target = STATE.copy()
         target[0] += math.radians(2)
         with self.assertRaisesRegex(RuntimeError, "蓝块接近高度越界"):
             robot.move(target, STATE, time.monotonic() + 3, reach=True, approach_height=0.2145)
+        base.ExecuteWaypointTrajectory.assert_not_called()
+        base.SendGripperCommand.assert_not_called()
+
+    def test_field_descent_retries_against_same_segment_then_dispatches_once(self):
+        base, cyclic = Mock(), Mock()
+        robot = Robot(base, cyclic, B, None)
+        # Synthetic profile: full and half reach 170.2 mm; 35% ends at 179.4 mm.
+        robot.tool_height = lambda q: 0.1702 if math.degrees(q[0]) >= 1.9 else 0.1844 - 0.005*q[0]/math.radians(1.4)
+        target = STATE.copy()
+        target[0] += math.radians(4)
+        arrived = STATE.copy()
+        arrived[0] += math.radians(1.4)
+        start = self.feedback(STATE, B.ARMSTATE_SERVOING_READY)
+        end = self.feedback(arrived, B.ARMSTATE_SERVOING_READY)
+        start.base.tool_pose_z = 0.1844
+        end.base.tool_pose_x, end.base.tool_pose_z = 0.003, 0.1794
+        cyclic.RefreshFeedback.side_effect = [start, end, end, end]
+        validated = []
+        def validate(traj, **_):
+            validated.append(traj.waypoints[0].angular_waypoint.angles[0])
+            return B.WaypointValidationReport()
+        base.ValidateWaypointList.side_effect = validate
+        def subscribe(callback, *args, **kwargs):
+            self.notify = callback
+            return 1
+        base.OnNotificationActionTopic.side_effect = subscribe
+        def execute(traj, **_):
+            self.assertAlmostEqual(traj.waypoints[0].angular_waypoint.angles[0], 1.4, places=5)
+            event = B.ActionNotification(action_event=B.ACTION_END)
+            event.handle.action_type = B.EXECUTE_WAYPOINT_LIST
+            self.notify(event)
+        base.ExecuteWaypointTrajectory.side_effect = execute
+        log = Mock()
+        robot.move(target, STATE, time.monotonic()+3, speed=1, reach=True, approach_height=0.210,
+                   field_descent=True, log=log)
+        self.assertEqual(len(validated), 2)
+        self.assertAlmostEqual(validated[-1], 1.4, places=5)
+        base.ExecuteWaypointTrajectory.assert_called_once()
+        base.SendGripperCommand.assert_not_called()
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("50% 候选未通过" in line for line in lines))
+        self.assertTrue(any("35%" in line for line in lines))
+        self.assertTrue(any("水平移动 3.00 mm" in line and "Z -5.00" in line for line in lines))
+
+    def test_shorter_segment_keeps_interior_height_samples(self):
+        robot = Robot(Mock(), None, B, None)
+        robot.tool_height = lambda q: 0.171 if abs(math.degrees(q[0]) - 1) < 0.001 else 0.1844
+        for degrees in (4, 2, 1.4):
+            target = STATE.copy()
+            target[0] += math.radians(degrees)
+            with self.assertRaisesRegex(RuntimeError, "蓝块接近高度越界"):
+                robot.check_approach_height(STATE, target, 0.21, field_descent=True)
+
+    def test_field_floor_stops_before_retry_or_dispatch(self):
+        base = Mock()
+        robot = Robot(base, None, B, None)
+        base.ValidateWaypointList.return_value = B.WaypointValidationReport()
+        robot.state = Mock(return_value=STATE)
+        robot.tool_height = Mock(side_effect=[0.18, 0.1699])
+        target = STATE.copy()
+        target[0] += math.radians(1)
+        with self.assertRaisesRegex(RuntimeError, "下限 170"):
+            robot.move(target, STATE, time.monotonic()+3, reach=True, approach_height=0.21, field_descent=True)
         base.ExecuteWaypointTrajectory.assert_not_called()
         base.SendGripperCommand.assert_not_called()
 

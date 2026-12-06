@@ -62,7 +62,7 @@ def thumbnails(sample):
     return photos
 
 
-def trial(config, task, password, cancel, approved, post, *, horizon=10):
+def trial(config, task, password, cancel, approved, post, *, horizon=10, field_descent=False):
     def log(line, **_):
         post("log", line)
 
@@ -94,7 +94,7 @@ def trial(config, task, password, cancel, approved, post, *, horizon=10):
             with connect(config["ip"], config["username"], password) as robot:
                 run(task, robot, feeds, predict, execute=True, rounds=80, speed=1, reach=True, preview_first=True,
                     confirm=confirm, confirm_next=confirm, cancel=cancel, log=log, horizon=horizon,
-                    approach_only=task == "拿起蓝色方块",
+                    approach_only=task == "拿起蓝色方块", field_descent=field_descent,
                     show_observation=lambda round_number, obs: post("photos", (round_number, thumbnails(obs))),
                     show_plan=lambda deg, initial, goal: post(
                         "plan", f"预览航点 · 最大关节位移 {deg:.1f}°，夹爪 {initial:.1%} → {goal:.1%}"))
@@ -150,6 +150,10 @@ class App:
         self.short = tk.BooleanVar(value=False)
         self.shortbox = ttk.Checkbutton(bar, text="试验五步窗口", variable=self.short)
         self.shortbox.pack(side="left")
+        self.descent = tk.BooleanVar(value=False)
+        self.descentbox = ttk.Checkbutton(wrap, text="蓝块现场下降检查（单轮最多 12 mm，下限 170 mm）",
+                                           variable=self.descent)
+        self.descentbox.pack(anchor="w")
         self.settings = ttk.Button(bar, text="连接设置", command=self.edit)
         self.settings.pack(side="right")
         ttk.Button(bar, text="日志", command=self.logs).pack(side="right", padx=4)
@@ -223,6 +227,9 @@ class App:
         if not 0 < len(task) <= 512:
             messagebox.showinfo("机械臂指令", "请输入 1–512 个字符。", parent=self.root)
             return
+        if self.descent.get() and task != "拿起蓝色方块":
+            messagebox.showinfo("现场下降检查", "该选项适用于指令“拿起蓝色方块”。", parent=self.root)
+            return
         try:
             connection(self.config)
         except ValueError as exc:
@@ -253,15 +260,16 @@ class App:
             self.text.insert("end", self.lines[0] + "\n")
         self.go.configure(state="disabled", text="正在预览")
         self.stop.configure(state="normal")
-        for w in (self.entry, self.shortbox, self.settings):
+        for w in (self.entry, self.shortbox, self.descentbox, self.settings):
             w.configure(state="disabled")
         self.status.set("正在连接云端并加载模型…")
         horizon = 5 if self.short.get() else 10
         def post(kind, value):
             self.queue.put((kind, value))
+        field_descent = self.descent.get()
         def worker():
             try:
-                trial(dict(self.config), task, password, self.cancel, self.approved, post, horizon=horizon)
+                trial(dict(self.config), task, password, self.cancel, self.approved, post, horizon=horizon, field_descent=field_descent)
                 result = "本次试跑已结束 · 请核对实物"
             except InterruptedError:
                 result = "试跑已停止"
@@ -327,7 +335,7 @@ class App:
                         return
                     self.go.configure(state="normal", text="预览指令")
                     self.stop.configure(state="disabled")
-                    for w in (self.entry, self.shortbox, self.settings):
+                    for w in (self.entry, self.shortbox, self.descentbox, self.settings):
                         w.configure(state="normal")
         if self.busy:
             self.elapsed.configure(text=f"本次已用 {int(time.monotonic()-self.started)} 秒")

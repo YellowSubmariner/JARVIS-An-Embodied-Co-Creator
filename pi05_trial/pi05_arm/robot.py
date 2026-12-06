@@ -17,6 +17,9 @@ WAYPOINT_SETTLE_SECONDS = 3.0
 MANUAL_HANDOFF_SETTLE_SECONDS = 10.0
 MAX_HANDOFF_SPEED_DPS = 0.2
 APPROACH_HEIGHT_TOLERANCE_M = 0.005
+FIELD_MAX_DESCENT_M = 0.012
+FIELD_MIN_HEIGHT_M = 0.170
+HEIGHT_RETRY_FRACTIONS = (0.50, 0.35, 0.25, 0.15, 0.08)
 
 def height_roundoff_m(z):
     """Half a binary32 spacing, for a Kortex Pose.z rounded to nearest."""
@@ -137,6 +140,12 @@ class Robot:
     def __init__(self, base, cyclic, pb, options):
         self.base, self.cyclic, self.pb, self.options = base, cyclic, pb, options
 
+        self.last_tool_xyz = None
+
+    def remember_tool_position(self, feedback):
+        xyz = (feedback.base.tool_pose_x, feedback.base.tool_pose_y, feedback.base.tool_pose_z)
+        self.last_tool_xyz = xyz if all(map(math.isfinite, xyz)) else None
+
     def state(self):
         feedback = self.cyclic.RefreshFeedback(options=self.options)
         state = measured_state(feedback)
@@ -148,6 +157,7 @@ class Robot:
             raise ValueError("关节速度反馈无效")
         if any(abs(j.velocity) > 1 for j in feedback.actuators):
             raise ArmInMotion("机械臂仍在运动")
+        self.remember_tool_position(feedback)
         return state
 
     def settled_state(self, target, grip_before, *, cancel=None, log=print):
@@ -192,6 +202,7 @@ class Robot:
                 elapsed = ready_at - started
                 if handoff_pose is not None:
                     log(f"机械臂已恢复就绪 (7) | 航点结束后等待 {elapsed:.2f} 秒", flush=True)
+                self.remember_tool_position(feedback)
                 return state, elapsed > WAYPOINT_SETTLE_SECONDS
             time.sleep(0.05)
         raise TimeoutError(f"航点结束后等待 {deadline - started:g} 秒，未连续三次读到就绪且停稳的反馈（最后状态 {mode}），本轮中止")
@@ -208,24 +219,31 @@ class Robot:
             raise ValueError("Kortex 返回的末端高度无效")
         return z
 
-    def check_approach_height(self, current, target, reference, *, cancel=None, log=print):
+    def check_approach_height(self, current, target, reference, *, field_descent=False, cancel=None, log=print):
         # Check sampled positions of the proposed joint segment, not the physical clearance.
-        divisions = max(1, math.ceil(difference_deg(current, target)))
-        bottom = top = self.tool_height(current)
+        travel_deg = difference_deg(current, target)
+        divisions = max(1, math.ceil(travel_deg))
+        start_z = bottom = top = self.tool_height(current)
         for step in range(1, divisions + 1):
             check_cancel(cancel)
-            fraction = step / divisions
+            # Anchor interior samples at whole degrees of travel from the start.
+            # Shortening a segment retains previously checked points along its prefix.
+            fraction = step / travel_deg if step < divisions else 1.0
             pose = [q + fraction * (t - q) for q, t in zip(current[:7], target[:7])]
             height = self.tool_height(pose)
             bottom, top = min(bottom, height), max(top, height)
-        lower = reference - APPROACH_HEIGHT_TOLERANCE_M
+        if field_descent and bottom < FIELD_MIN_HEIGHT_M:
+            raise RuntimeError(f"低于现场下限 170.0 mm，本轮中止 | 最低采样 {bottom * 1000:.4f} mm")
+        lower_reference = start_z if field_descent else reference
+        lower = lower_reference - (FIELD_MAX_DESCENT_M if field_descent else APPROACH_HEIGHT_TOLERANCE_M)
         upper = reference + APPROACH_HEIGHT_TOLERANCE_M
         if not math.isfinite(reference):
             raise ValueError("接近检查的起始参考高度无效")
         detail = (f"起始 {reference * 1000:.4f} mm，允许 [{lower * 1000:.4f}, {upper * 1000:.4f}] mm，"
-                  f"本轮采样 [{bottom * 1000:.4f}, {top * 1000:.4f}] mm")
+                  f"本轮采样 [{bottom * 1000:.4f}, {top * 1000:.4f}] mm，"
+                  f"从本轮起点最大下降 {(start_z - bottom) * 1000:.4f} mm")
         # Both the reference and each sampled Pose.z arrive rounded to binary32.
-        lower_roundoff = height_roundoff_m(reference) + height_roundoff_m(bottom)
+        lower_roundoff = height_roundoff_m(lower_reference) + height_roundoff_m(bottom)
         upper_roundoff = height_roundoff_m(reference) + height_roundoff_m(top)
         below, above = max(0.0, lower - bottom), max(0.0, top - upper)
         detail += (f"，低于下限 {below * 1e6:.6g} µm，高于上限 {above * 1e6:.6g} µm"
@@ -233,6 +251,38 @@ class Robot:
         if below > lower_roundoff or above > upper_roundoff:
             raise ApproachHeightError(f"蓝块接近高度越界：{detail}")
         log(f"接近高度检查通过 | {detail}", flush=True)
+
+    def shorter_approach(self, current, target, reference, trajectory, expires, field_descent, cancel, log):
+        point = trajectory.waypoints[0].angular_waypoint
+        last_reason = "所有候选均低于 0.15° 运动门槛"
+        for fraction in HEIGHT_RETRY_FRACTIONS:
+            check_cancel(cancel)
+            if time.monotonic() >= expires:
+                raise TimeoutError("高度复检时观测已过期")
+            candidate = [q + fraction * (t - q) for q, t in zip(current[:7], target[:7])] + [current[-1]]
+            if difference_deg(current, candidate) <= 0.15:
+                break
+            try:
+                self.check_approach_height(current, candidate, reference, field_descent=field_descent,
+                                           cancel=cancel, log=log)
+            except ApproachHeightError as exc:
+                last_reason = str(exc)
+                log(f"{fraction:.0%} 候选未通过 | {exc}", flush=True)
+                continue
+            point.angles[:] = waypoint_angles(candidate)
+            check_cancel(cancel)
+            if time.monotonic() >= expires:
+                raise TimeoutError("Kortex 复检前观测已过期")
+            report = self.base.ValidateWaypointList(trajectory, options=self.options)
+            errors = report.trajectory_error_report.trajectory_error_elements
+            if not errors:
+                log(f"候选已缩短至 {fraction:.0%}，通过高度与 Kortex 两项复检", flush=True)
+                return candidate
+            if any(e.error_type != self.pb.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_POSITION for e in errors):
+                raise RuntimeError(f"Kortex 拒绝缩短航点，停止复检：{report.trajectory_error_report}")
+            last_reason = str(report.trajectory_error_report)
+            log(f"Kortex 拒绝 {fraction:.0%} 候选 | {last_reason}", flush=True)
+        raise ApproachHeightError(f"没有可执行的缩短航点 | {last_reason}")
 
     def wait_after_gripper(self, pose, goal, *, cancel=None, log=print):
         deadline = time.monotonic() + MANUAL_HANDOFF_SETTLE_SECONDS
@@ -270,8 +320,9 @@ class Robot:
         raise TimeoutError(f"夹爪动作后未确认停稳就绪（最后状态 {mode}，实测 {last_grip:.2%}，目标 {goal:.2%}）")
 
     def move(self, target, origin, expires, speed=MAX_SPEED_DPS, *, reach=False, cancel=None, log=print,
-             approach_height=None):
+             approach_height=None, field_descent=False):
         current = self.state()
+        start_xyz = self.last_tool_xyz
         if difference_deg(current, origin) > 0.75 or abs(current[-1] - origin[-1]) > 0.04:
             raise ValueError("推理期间实测姿态发生变化")
         target = limited_target(target, current, reach=reach)
@@ -299,31 +350,21 @@ class Robot:
                 point.angles[:] = waypoint_angles(target)
                 # Keep the original duration: this correction only slows the segment.
                 check_cancel(cancel)
-                if time.monotonic() > expires:
+                if time.monotonic() >= expires:
                     raise TimeoutError("重新校验前预测已过期")
                 retry = self.base.ValidateWaypointList(trajectory, options=self.options)
                 if retry.trajectory_error_report.trajectory_error_elements:
                     raise RuntimeError(f"Kortex 拒绝缩短后的航点\n{retry.trajectory_error_report}")
             if approach_height is not None:
                 try:
-                    self.check_approach_height(current, target, approach_height, cancel=cancel, log=log)
+                    self.check_approach_height(current, target, approach_height, field_descent=field_descent,
+                                               cancel=cancel, log=log)
                 except ApproachHeightError as exc:
                     log(f"当前候选未通过高度检查 | {exc}", flush=True)
-                    if distance / 2 <= 0.15:
-                        raise
-                    target = [(q + t) / 2 for q, t in zip(current[:7], target[:7])] + [current[-1]]
+                    target = self.shorter_approach(current, target, approach_height, trajectory, expires,
+                                                   field_descent, cancel, log)
                     distance = difference_deg(current, target)
-                    log(f"按高度缩短一半后复检 | 最大关节位移 {distance:.3f}°", flush=True)
-                    self.check_approach_height(current, target, approach_height, cancel=cancel, log=log)
-                    point.angles[:] = waypoint_angles(target)
-                    check_cancel(cancel)
-                    if time.monotonic() > expires:
-                        raise TimeoutError("高度缩短航点重新校验前预测已过期")
-                    retry = self.base.ValidateWaypointList(trajectory, options=self.options)
-                    if retry.trajectory_error_report.trajectory_error_elements:
-                        raise RuntimeError(f"Kortex 拒绝按高度缩短后的航点\n{retry.trajectory_error_report}")
                     shortened = True
-                    log(f"{exc}；已缩短一半并通过两项复检。", flush=True)
             events = Queue()
 
             def on_action(n):
@@ -333,7 +374,7 @@ class Robot:
 
             handle = self.base.OnNotificationActionTopic(on_action, self.pb.NotificationOptions(), options=self.options)
             try:
-                if time.monotonic() > expires:
+                if time.monotonic() >= expires:
                     raise TimeoutError("预测已过期")
                 check_cancel(cancel)
                 self.base.ExecuteWaypointTrajectory(trajectory, options=self.options)
@@ -354,7 +395,7 @@ class Robot:
                 log("已收到 Kortex 航点结束通知", flush=True)
             finally:
                 self.base.Unsubscribe(handle, options=self.options)
-        elif time.monotonic() > expires:
+        elif time.monotonic() >= expires:
             raise TimeoutError("预测已过期")
         settled_late = False
         if distance > 0.15:
@@ -365,6 +406,10 @@ class Robot:
             raise RuntimeError("实测关节未到达本轮航点")
         log(f"到位反馈 | 最大实测关节位移 {difference_deg(origin, current):.2f}° | "
               f"目标误差 {difference_deg(current, target):.2f}°", flush=True)
+        if start_xyz is not None and self.last_tool_xyz is not None:
+            dx, dy, dz = [(end - start) * 1000 for start, end in zip(start_xyz, self.last_tool_xyz)]
+            log(f"末端实测位移（基座系）| X {dx:+.2f} mm，Y {dy:+.2f} mm，Z {dz:+.2f} mm，"
+                f"水平移动 {math.hypot(dx, dy):.2f} mm", flush=True)
         if shortened:
             log("仅完成缩短航点，本轮夹爪跳过，下一轮重新观察。", flush=True)
             return

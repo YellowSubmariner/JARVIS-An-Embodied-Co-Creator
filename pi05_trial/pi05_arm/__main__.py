@@ -90,7 +90,7 @@ def policy_session(args, *, cancel=None, log=print):
 
 def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, reach=False, preview_first=False,
         confirm=None, confirm_next=None, cancel=None, log=print, show_observation=None, show_plan=None, horizon=WINDOW,
-        approach_only=False):
+        approach_only=False, field_descent=False):
     from .cameras import observe
     approach_height = None
 
@@ -150,7 +150,7 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
                 moving = True
                 started = time.monotonic()
                 robot.move(target, origin, observed_at + 3, speed, reach=reach, cancel=cancel, log=log,
-                           approach_height=approach_height)
+                           approach_height=approach_height, field_descent=field_descent)
                 log(f"执行与到位反馈 {time.monotonic()-started:.2f}s", flush=True)
                 if confirm_next is not None:
                     # move() confirmed the arm and any gripper command had settled.

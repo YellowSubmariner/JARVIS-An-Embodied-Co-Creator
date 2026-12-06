@@ -26,7 +26,7 @@ class OperatorTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 desktop.connection(config)
 
-    def simulate(self, approved_steps):
+    def simulate(self, approved_steps, *, field_descent=False):
         config = desktop.defaults()
         config.update(server="test", identity="")
         cancel, accepted = threading.Event(), threading.Event()
@@ -62,10 +62,11 @@ class OperatorTest(unittest.TestCase):
              patch("pi05_arm.cameras.observe", side_effect=lambda *_: ({"state":state}, time.monotonic())):
             args = (config, "拿起蓝色方块", "dummy", cancel, accepted, post)
             with self.assertRaises(InterruptedError):
-                desktop.trial(*args)
+                desktop.trial(*args, field_descent=field_descent)
             self.assertEqual(robot.move.call_count, approved_steps)
             self.assertEqual(predict.call_count, approved_steps + 1)
             if approved_steps:
+                self.assertEqual(robot.move.call_args.kwargs["field_descent"], field_descent)
                 self.assertGreater(robot.move.call_args.args[0][0], 0)
                 self.assertEqual(robot.move.call_args.kwargs["approach_height"], 0.2145)
             robot.stop.assert_not_called()
@@ -80,6 +81,9 @@ class OperatorTest(unittest.TestCase):
 
     def test_two_separate_approvals_use_one_model(self):
         self.simulate(2)
+
+    def test_field_descent_reaches_robot_only_after_approval(self):
+        self.simulate(1, field_descent=True)
 
     def test_cancel_during_waypoint(self):
         try:
