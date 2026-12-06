@@ -90,9 +90,10 @@ def policy_session(args, *, cancel=None, log=print):
 
 def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, reach=False, preview_first=False,
         confirm=None, confirm_next=None, cancel=None, log=print, show_observation=None, show_plan=None, horizon=WINDOW,
-        approach_only=False, field_descent=False):
+        approach_only=False, field_descent=False, complete=False):
     from .cameras import observe
     approach_height = None
+    open_grip = grasp_height = None
 
     def propose(seq, timeout):
         nonlocal approach_height
@@ -107,13 +108,13 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
         received = time.monotonic()
         origin = sample["state"]
         try:
-            target = target_for(actions, origin, reach=reach, horizon=horizon)
+            target = target_for(actions, origin, reach=reach, horizon=horizon, complete=complete)
         except ValueError as exc:
             raise ValueError(f"第 {seq} 轮，{horizon}步窗口拒收：{exc}") from exc
-        if approach_only and approach_height is None:
+        if (approach_only or complete) and approach_height is None:
             approach_height = robot.tool_height(origin)
-            log(f"蓝块接近检查 | 本次起始末端高度 {approach_height * 1000:.1f} mm", flush=True)
-            log(f"预览末端高度 | 目标 {robot.tool_height(target) * 1000:.1f} mm", flush=True)
+            log(f"工作区检查 | 本次起始末端高度 {approach_height * 1000:.1f} mm", flush=True)
+            log(f"候选末端高度 | 目标 {robot.tool_height(target) * 1000:.1f} mm", flush=True)
         distance = difference_deg(origin, target)
         if seq == 0 and show_plan:
             show_plan(distance, origin[-1], target[-1])
@@ -149,8 +150,23 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
                 check_cancel(cancel)
                 moving = True
                 started = time.monotonic()
-                robot.move(target, origin, observed_at + 3, speed, reach=reach, cancel=cancel, log=log,
-                           approach_height=approach_height, field_descent=field_descent)
+                if complete:
+                    state = robot.move_complete(target, origin, observed_at + 3, speed, approach_height,
+                                                cancel=cancel, log=log)
+                    if "蓝色方块" in task and robot.last_tool_xyz is not None:
+                        z = robot.last_tool_xyz[2]
+                        open_grip = origin[-1] if open_grip is None else min(open_grip, origin[-1])
+                        if state[-1] < open_grip + 0.05:
+                            grasp_height = None
+                        elif state[-1] >= open_grip + 0.10 and grasp_height is None:
+                            grasp_height = z
+                        if grasp_height is not None and z - grasp_height >= 0.015:
+                            result = "检测到夹爪收合后末端已抬升至少 15 mm，已停下。请核对蓝块是否随夹爪离桌。"
+                            log(result, flush=True)
+                            return result
+                else:
+                    robot.move(target, origin, observed_at + 3, speed, reach=reach, cancel=cancel, log=log,
+                               approach_height=approach_height, field_descent=field_descent)
                 log(f"执行与到位反馈 {time.monotonic()-started:.2f}s", flush=True)
                 if confirm_next is not None:
                     # move() confirmed the arm and any gripper command had settled.
@@ -161,7 +177,9 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
                         if not confirm_next(n, review):
                             return
         if execute:
-            log("已达到轮数上限。请根据积木是否被夹起并离开桌面判定结果。")
+            result = "已达到轮数上限。请根据积木是否被夹起并离开桌面判定结果。"
+            log(result)
+            return result
     finally:
         if moving:
             robot.stop()

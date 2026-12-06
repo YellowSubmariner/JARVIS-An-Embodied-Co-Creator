@@ -26,64 +26,34 @@ class OperatorTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 desktop.connection(config)
 
-    def simulate(self, approved_steps, *, field_descent=False):
+    def test_one_instruction_executes_fresh_targets_until_grasp_and_lift_feedback(self):
         config = desktop.defaults()
         config.update(server="test", identity="")
-        cancel, accepted = threading.Event(), threading.Event()
+        cancel = threading.Event()
         robot = Mock()
-        robot.tool_height.return_value = 0.2145
+        robot.tool_height.return_value = 0.210
         state = [0.] * 8
-        outputs = [[state[:] for _ in range(50)] for _ in range(approved_steps + 1)]
-        outputs[0][9][0] = -0.02
+        def move(target, origin, *_args, **_kwargs):
+            state[:] = target
+            robot.last_tool_xyz = (0, 0, 0.18 if robot.move_complete.call_count == 1 else 0.197)
+            return state.copy()
+        robot.move_complete.side_effect = move
+        outputs = [[state[:] for _ in range(50)] for _ in range(3)]
         for output in outputs[1:]:
-            output[9][0] = 0.02
+            output[4][0], output[4][-1] = 0.10, 0.30
         predict = Mock(side_effect=outputs)
-        seen = []
-        observed_rounds = []
-        reviewed_rounds = []
-        def post(kind, value):
-            seen.append(kind)
-            if kind == "photos":
-                observed_rounds.append(value[0])
-            if kind == "review_photos":
-                reviewed_rounds.append(value[0])
-            if kind == "confirm":
-                self.assertEqual(robot.move.call_count, value)
-                self.assertFalse(accepted.is_set())
-                if value < approved_steps:
-                    accepted.set()
-                else:
-                    cancel.set()
-
         with patch.object(desktop, "policy_session", return_value=nullcontext(predict)) as session, \
              patch.object(desktop, "cameras", return_value=nullcontext(())), \
              patch.object(desktop, "connect", return_value=nullcontext(robot)), \
              patch.object(desktop, "thumbnails", return_value=[]), \
-             patch("pi05_arm.cameras.observe", side_effect=lambda *_: ({"state":state}, time.monotonic())):
-            args = (config, "拿起蓝色方块", "dummy", cancel, accepted, post)
-            with self.assertRaises(InterruptedError):
-                desktop.trial(*args, field_descent=field_descent)
-            self.assertEqual(robot.move.call_count, approved_steps)
-            self.assertEqual(predict.call_count, approved_steps + 1)
-            if approved_steps:
-                self.assertEqual(robot.move.call_args.kwargs["field_descent"], field_descent)
-                self.assertGreater(robot.move.call_args.args[0][0], 0)
-                self.assertEqual(robot.move.call_args.kwargs["approach_height"], 0.2145)
-            robot.stop.assert_not_called()
-            session.assert_called_once()
-        self.assertLess(seen.index("photos"), seen.index("confirm"))
-        self.assertLess(seen.index("plan"), seen.index("confirm"))
-        self.assertEqual(observed_rounds, list(range(approved_steps + 1)))
-        self.assertEqual(reviewed_rounds, list(range(1, approved_steps + 1)))
-
-    def test_cancel_preview(self):
-        self.simulate(0)
-
-    def test_two_separate_approvals_use_one_model(self):
-        self.simulate(2)
-
-    def test_field_descent_reaches_robot_only_after_approval(self):
-        self.simulate(1, field_descent=True)
+             patch("pi05_arm.cameras.observe", side_effect=lambda *_: ({"state":state.copy()}, time.monotonic())):
+            result = desktop.trial(config, "拿起蓝色方块", "dummy", cancel, Mock())
+        self.assertIn("抬升", result)
+        self.assertEqual(robot.move_complete.call_count, 2)
+        self.assertEqual(robot.move_complete.call_args_list[0].args[0][0], 0.10)
+        self.assertEqual(predict.call_count, 3)
+        session.assert_called_once()
+        robot.stop.assert_called_once()
 
     def test_cancel_during_waypoint(self):
         try:

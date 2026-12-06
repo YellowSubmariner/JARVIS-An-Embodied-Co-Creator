@@ -71,7 +71,7 @@ def waypoint_duration(speed, distance=None):
     return MIN_DURATION_S * MAX_SPEED_DPS / speed
 
 
-def target_for(actions, measured, *, reach=False, horizon=WINDOW):
+def target_for(actions, measured, *, reach=False, horizon=WINDOW, complete=False):
     if horizon not in (5, 10):
         raise ValueError("动作窗口只支持 5 或 10 步")
     if not isinstance(actions, list) or len(actions) != 50 or any(
@@ -87,7 +87,10 @@ def target_for(actions, measured, *, reach=False, horizon=WINDOW):
                                  f"预测 {math.degrees(goal):.2f}°，偏差 {delta:+.2f}°，限值 ±{MAX_RAW_DEG:g}°")
         if not -0.05 <= action[7] <= 1.05:
             raise ValueError(f"第{step}步夹爪越界：预测 {action[7]:.4f}，允许范围 [-0.05, 1.05]")
-    return limited_target(actions[horizon - 1], measured, reach=reach)
+    goal = actions[horizon - 1]
+    if complete:
+        return [*goal[:7], max(0., min(1., goal[-1]))]
+    return limited_target(goal, measured, reach=reach)
 
 
 # The seven-axis Gen3 has bounded joints J2, J4 and J6. Keep the dataset's
@@ -319,6 +322,123 @@ class Robot:
             time.sleep(0.05)
         raise TimeoutError(f"夹爪动作后未确认停稳就绪（最后状态 {mode}，实测 {last_grip:.2%}，目标 {goal:.2%}）")
 
+    def execute_validated(self, trajectory, duration, expires, cancel, log):
+        events = Queue()
+
+        def on_action(n):
+            if (n.handle.action_type == self.pb.EXECUTE_WAYPOINT_LIST
+                    and n.action_event in (self.pb.ACTION_END, self.pb.ACTION_ABORT)):
+                events.put(n)
+
+        handle = self.base.OnNotificationActionTopic(on_action, self.pb.NotificationOptions(), options=self.options)
+        try:
+            if time.monotonic() >= expires:
+                raise TimeoutError("预测已过期")
+            check_cancel(cancel)
+            self.base.ExecuteWaypointTrajectory(trajectory, options=self.options)
+            log("航点已下发给 Kortex", flush=True)
+            until = time.monotonic() + duration + 4
+            while True:
+                check_cancel(cancel)
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("等待 Kortex 航点结束超时")
+                try:
+                    event = events.get(timeout=min(0.1, remaining))
+                    break
+                except Empty:
+                    continue
+            if event.action_event != self.pb.ACTION_END:
+                raise RuntimeError(f"Kortex 中止了航点\n{event}")
+            log("已收到 Kortex 航点结束通知", flush=True)
+        finally:
+            self.base.Unsubscribe(handle, options=self.options)
+
+    def complete_joint_trajectory(self, current, target, speed, reference, field_descent, expires, cancel, log):
+        """Time-scale the full joint segment. Preflight the whole list before dispatch."""
+        trajectory = self.pb.WaypointList()
+        distance = difference_deg(current, target)
+        segments = max(1, math.ceil(distance)) if field_descent else 1
+        previous = current
+        duration = 0.0
+        for step in range(1, segments + 1):
+            check_cancel(cancel)
+            if time.monotonic() >= expires:
+                raise TimeoutError("完整动作校验前观测已过期")
+            ratio = step / segments
+            pose = target if step == segments else [q + ratio * (t - q) for q, t in zip(current[:7], target[:7])]
+            if reference is not None:
+                self.check_approach_height(previous, pose, reference, field_descent=field_descent,
+                                           cancel=cancel, log=log)
+            point = trajectory.waypoints.add().angular_waypoint
+            point.angles.extend(waypoint_angles(pose))
+            point.maximum_velocities.extend([speed] * 7)
+            point.duration = waypoint_duration(speed, difference_deg(previous, pose))
+            duration += point.duration
+            previous = pose
+        check_cancel(cancel)
+        report = self.base.ValidateWaypointList(trajectory, options=self.options)
+        if report.trajectory_error_report.trajectory_error_elements:
+            raise RuntimeError(f"Kortex 拒绝完整动作，整条轨迹未执行\n{report.trajectory_error_report}")
+        return trajectory, duration
+
+    def move_complete(self, target, origin, expires, speed, reference, *, cancel=None, log=print):
+        current = self.state()
+        start_xyz = self.last_tool_xyz
+        if difference_deg(current, origin) > 0.75 or abs(current[-1] - origin[-1]) > 0.04:
+            raise ValueError("推理期间实测姿态发生变化")
+        distance = difference_deg(current, target)
+        if distance > MAX_RAW_DEG:
+            raise ValueError(f"原目标与最新状态相差 {distance:.2f}°，超过 {MAX_RAW_DEG:g}°")
+        # The floor also applies to stationary gripper commands.
+        if self.tool_height(current) < FIELD_MIN_HEIGHT_M:
+            raise RuntimeError("当前末端低于现场下限 170 mm，停止")
+        if time.monotonic() >= expires:
+            raise TimeoutError("观测已过期")
+        check_cancel(cancel)
+        if distance > 0.15:
+            trajectory, duration = self.complete_joint_trajectory(current, target, speed, reference, True,
+                                                                  expires, cancel, log)
+            checked = self.state()
+            if difference_deg(checked, current) > 0.15 or abs(checked[-1] - current[-1]) > 0.01:
+                raise RuntimeError("完整轨迹校验期间起点变化，请重新观察")
+            log(f"原目标位移 {distance:.3f}°，完整轨迹 {len(trajectory.waypoints)} 个航点，"
+                f"时长 {duration:.2f} 秒", flush=True)
+            self.execute_validated(trajectory, duration, expires, cancel, log)
+            current, late = self.settled_state(target, current[-1], cancel=cancel, log=log)
+            error = difference_deg(current, target)
+            if error > 0.8:
+                raise RuntimeError(f"完整动作未到位，最大目标误差 {error:.2f}°")
+            if start_xyz is not None and self.last_tool_xyz is not None:
+                dx, dy, dz = [1000 * (b - a) for a, b in zip(start_xyz, self.last_tool_xyz)]
+                log(f"原目标到位 | 误差 {error:.3f}° | 实测 X {dx:+.2f}、Y {dy:+.2f}、Z {dz:+.2f} mm", flush=True)
+            if late:
+                log("就绪恢复较慢，重新观察后更新夹爪目标", flush=True)
+                return current
+        if self.last_tool_xyz is not None and self.last_tool_xyz[2] < FIELD_MIN_HEIGHT_M:
+            raise RuntimeError("实测末端低于现场下限 170 mm，停止")
+        # Small gripper increments cover the entire requested travel. Stop pushing on a stall.
+        goal = target[-1]
+        for _ in range(26):
+            if abs(goal - current[-1]) <= 0.01:
+                return current
+            check_cancel(cancel)
+            before = current[-1]
+            step = limited_grip(goal, before)
+            command = self.pb.GripperCommand(mode=self.pb.GRIPPER_POSITION)
+            command.gripper.finger.add(finger_identifier=1, value=step)
+            self.base.SendGripperCommand(command, options=self.options)
+            self.wait_after_gripper(current, step, cancel=cancel, log=log)
+            current = self.state()
+            if difference_deg(current, target) > 0.8:
+                raise RuntimeError("夹爪执行期间关节偏离目标")
+            if abs(current[-1] - step) > 0.01:
+                log("夹爪已停稳但未到达分段目标，停止继续加压，重新观察", flush=True)
+                return current
+        if abs(goal - current[-1]) > 0.01:
+            raise RuntimeError("夹爪未到达完整目标")
+        return current
+
     def move(self, target, origin, expires, speed=MAX_SPEED_DPS, *, reach=False, cancel=None, log=print,
              approach_height=None, field_descent=False):
         current = self.state()
@@ -365,36 +485,7 @@ class Robot:
                                                    field_descent, cancel, log)
                     distance = difference_deg(current, target)
                     shortened = True
-            events = Queue()
-
-            def on_action(n):
-                if (n.handle.action_type == self.pb.EXECUTE_WAYPOINT_LIST
-                        and n.action_event in (self.pb.ACTION_END, self.pb.ACTION_ABORT)):
-                    events.put(n)
-
-            handle = self.base.OnNotificationActionTopic(on_action, self.pb.NotificationOptions(), options=self.options)
-            try:
-                if time.monotonic() >= expires:
-                    raise TimeoutError("预测已过期")
-                check_cancel(cancel)
-                self.base.ExecuteWaypointTrajectory(trajectory, options=self.options)
-                log("航点已下发给 Kortex", flush=True)
-                until = time.monotonic() + point.duration + 4
-                while True:
-                    check_cancel(cancel)
-                    remaining = until - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("等待 Kortex 航点结束超时")
-                    try:
-                        event = events.get(timeout=min(0.1, remaining))
-                        break
-                    except Empty:
-                        continue
-                if event.action_event != self.pb.ACTION_END:
-                    raise RuntimeError(f"Kortex 中止了航点\n{event}")
-                log("已收到 Kortex 航点结束通知", flush=True)
-            finally:
-                self.base.Unsubscribe(handle, options=self.options)
+            self.execute_validated(trajectory, point.duration, expires, cancel, log)
         elif time.monotonic() >= expires:
             raise TimeoutError("预测已过期")
         settled_late = False

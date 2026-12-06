@@ -62,29 +62,9 @@ def thumbnails(sample):
     return photos
 
 
-def trial(config, task, password, cancel, approved, post, *, horizon=10, field_descent=False):
+def trial(config, task, password, cancel, post):
     def log(line, **_):
         post("log", line)
-
-    def confirm(completed=0, review=None):
-        approved.clear()
-        if review is not None:
-            post("review_photos", (completed, thumbnails(review)))
-            post("plan", "")
-        post("confirm", completed)
-        deadline = time.monotonic() + 120
-        next_feedback = time.monotonic() + 2
-        while True:
-            check_cancel(cancel)
-            if time.monotonic() >= deadline:
-                raise TimeoutError("等待现场确认超过 2 分钟，试跑会话已结束")
-            if approved.wait(0.1):
-                check_cancel(cancel)
-                return True
-            now = time.monotonic()
-            if now >= next_feedback:
-                robot.state()  # Keep Kortex connected while checking that the arm remains ready.
-                next_feedback = now + 2
 
     with policy_session(connection(config), cancel=cancel, log=log) as predict:
         check_cancel(cancel)
@@ -92,18 +72,15 @@ def trial(config, task, password, cancel, approved, post, *, horizon=10, field_d
         with cameras(config["top"], config["wrist"] or f"rtsp://{config['ip']}/color") as feeds:
             check_cancel(cancel)
             with connect(config["ip"], config["username"], password) as robot:
-                run(task, robot, feeds, predict, execute=True, rounds=80, speed=1, reach=True, preview_first=True,
-                    confirm=confirm, confirm_next=confirm, cancel=cancel, log=log, horizon=horizon,
-                    approach_only=task == "拿起蓝色方块", field_descent=field_descent,
-                    show_observation=lambda round_number, obs: post("photos", (round_number, thumbnails(obs))),
-                    show_plan=lambda deg, initial, goal: post(
-                        "plan", f"预览航点 · 最大关节位移 {deg:.1f}°，夹爪 {initial:.1%} → {goal:.1%}"))
+                return run(task, robot, feeds, predict, execute=True, rounds=80, speed=1, reach=True,
+                           cancel=cancel, log=log, horizon=5, complete=True,
+                           show_observation=lambda n, obs: post("photos", (n, thumbnails(obs))))
 
 
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("JARVIS · 机械臂试跑（同一会话逐步确认）")
+        root.title("JARVIS · 机械臂试跑（低速连续执行）")
         self.config = defaults()
         config_error = None
         try:
@@ -114,13 +91,13 @@ class App:
         except (OSError, ValueError, AttributeError):
             config_error = "连接设置读取失败，请点“连接设置”重新保存。"
         self.queue = Queue()
-        self.busy = self.waiting = self.closing = False
-        self.cancel, self.approved = threading.Event(), threading.Event()
+        self.busy = self.closing = False
+        self.cancel = threading.Event()
         self.lines, self.photos = [], []
         self.logwin = None
         wrap = ttk.Frame(root, padding=18)
         wrap.pack(fill="both", expand=True)
-        self.status = tk.StringVar(value=config_error or "就绪 · 输入指令后先预览")
+        self.status = tk.StringVar(value=config_error or "就绪 · 输入指令后点击开始执行")
         self.command = tk.StringVar(value="拿起蓝色方块")
         ttk.Label(wrap, text="机械臂指令", font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
         self.entry = ttk.Entry(wrap, textvariable=self.command, font=("Microsoft YaHei UI", 13))
@@ -128,32 +105,22 @@ class App:
         views = ttk.Frame(wrap)
         views.pack(fill="x")
         self.views = []
-        for i, title in enumerate(("顶视 · 预览快照", "腕部 · 预览快照")):
+        for i, title in enumerate(("顶视 · 现场画面", "腕部 · 现场画面")):
             views.columnconfigure(i, weight=1)
             panel = ttk.LabelFrame(views, text=title, padding=3)
             panel.grid(row=0, column=i, padx=3, sticky="nsew")
-            picture = ttk.Label(panel, text="等待预览画面", anchor="center", width=30)
+            picture = ttk.Label(panel, text="等待现场画面", anchor="center", width=30)
             picture.pack(fill="both", expand=True, ipady=5)
             self.views.append(picture)
         ttk.Label(wrap, textvariable=self.status, wraplength=520).pack(anchor="w", pady=(10, 2))
-        self.plan = ttk.Label(wrap)
-        self.plan.pack(anchor="w")
         self.elapsed = ttk.Label(wrap)
         self.elapsed.pack(anchor="w")
         bar = ttk.Frame(wrap)
         bar.pack(fill="x", pady=(12, 0))
-        self.go = ttk.Button(bar, text="预览指令", command=self.start)
+        self.go = ttk.Button(bar, text="开始执行", command=self.start)
         self.go.pack(side="left")
         self.stop = ttk.Button(bar, text="停止试跑", command=self.abort, state="disabled")
         self.stop.pack(side="left", padx=6)
-        ttk.Label(bar, text="每次确认执行一轮").pack(side="left", padx=(0, 8))
-        self.short = tk.BooleanVar(value=False)
-        self.shortbox = ttk.Checkbutton(bar, text="试验五步窗口", variable=self.short)
-        self.shortbox.pack(side="left")
-        self.descent = tk.BooleanVar(value=False)
-        self.descentbox = ttk.Checkbutton(wrap, text="蓝块现场下降检查（单轮最多 12 mm，下限 170 mm）",
-                                           variable=self.descent)
-        self.descentbox.pack(anchor="w")
         self.settings = ttk.Button(bar, text="连接设置", command=self.edit)
         self.settings.pack(side="right")
         ttk.Button(bar, text="日志", command=self.logs).pack(side="right", padx=4)
@@ -213,12 +180,6 @@ class App:
         ttk.Button(win, text="复制日志", command=copy).pack(anchor="e")
 
     def start(self):
-        if self.waiting:
-            self.waiting = False
-            self.go.configure(state="disabled", text="执行中")
-            self.status.set("执行中 · 正在重新观察现场")
-            self.approved.set()
-            return
         if self.busy:
             return
         if not CONFIG.is_file() and not self.edit():
@@ -226,9 +187,6 @@ class App:
         task = self.command.get().strip()
         if not 0 < len(task) <= 512:
             messagebox.showinfo("机械臂指令", "请输入 1–512 个字符。", parent=self.root)
-            return
-        if self.descent.get() and task != "拿起蓝色方块":
-            messagebox.showinfo("现场下降检查", "该选项适用于指令“拿起蓝色方块”。", parent=self.root)
             return
         try:
             connection(self.config)
@@ -246,31 +204,26 @@ class App:
             if not password:
                 return
         self.cancel.clear()
-        self.approved.clear()
         self.busy = True
         self.started = time.monotonic()
         self.lines = [f"指令：{task}"]
-        self.plan.configure(text="")
         self.photos.clear()
         for camera, view in zip(("顶视", "腕部"), self.views):
-            view.master.configure(text=f"{camera} · 预览快照")
-            view.configure(image="", text="等待本次预览")
+            view.master.configure(text=f"{camera} · 现场画面")
+            view.configure(image="", text="等待现场画面")
         if self.logwin and self.logwin.winfo_exists():
             self.text.delete("1.0", "end")
             self.text.insert("end", self.lines[0] + "\n")
-        self.go.configure(state="disabled", text="正在预览")
+        self.go.configure(state="disabled", text="执行中")
         self.stop.configure(state="normal")
-        for w in (self.entry, self.shortbox, self.descentbox, self.settings):
+        for w in (self.entry, self.settings):
             w.configure(state="disabled")
         self.status.set("正在连接云端并加载模型…")
-        horizon = 5 if self.short.get() else 10
         def post(kind, value):
             self.queue.put((kind, value))
-        field_descent = self.descent.get()
         def worker():
             try:
-                trial(dict(self.config), task, password, self.cancel, self.approved, post, horizon=horizon, field_descent=field_descent)
-                result = "本次试跑已结束 · 请核对实物"
+                result = trial(dict(self.config), task, password, self.cancel, post)
             except InterruptedError:
                 result = "试跑已停止"
             except Exception as exc:
@@ -281,8 +234,6 @@ class App:
     def abort(self):
         if self.busy:
             self.cancel.set()
-            self.approved.set()
-            self.waiting = False
             self.go.configure(state="disabled")
             self.stop.configure(state="disabled")
             self.status.set("正在结束试跑并释放设备…")
@@ -300,26 +251,13 @@ class App:
                 kind, value = self.queue.get_nowait()
             except Empty:
                 break
-            if kind in ("photos", "review_photos"):
+            if kind == "photos":
                 round_number, photos = value
-                if kind == "review_photos":
-                    caption = f"第 {round_number} 轮结束后"
-                else:
-                    caption = "预览快照" if round_number == 0 else f"第 {round_number} 轮观测"
+                caption = f"第 {round_number} 轮观测"
                 self.photos = [tk.PhotoImage(data=base64.b64encode(b), format="png") for b in photos]
                 for camera, view, photo in zip(("顶视", "腕部"), self.views, self.photos):
                     view.master.configure(text=f"{camera} · {caption}")
                     view.configure(image=photo, text="", width=0)
-            elif kind == "plan":
-                self.plan.configure(text=value)
-            elif kind == "confirm" and not self.cancel.is_set():
-                self.waiting = True
-                if value == 0:
-                    self.go.configure(state="normal", text="执行指令")
-                    self.status.set("预览完成 · 确认桌面、目标方块及手臂周围情况后可执行")
-                else:
-                    self.go.configure(state="normal", text="执行下一步")
-                    self.status.set(f"第 {value} 轮已停稳 · 确认方向和周围间隙后可继续")
             elif kind in ("log", "status", "done"):
                 self.lines.append(value)
                 if self.logwin and self.logwin.winfo_exists():
@@ -329,13 +267,13 @@ class App:
                     if kind != "log" or value.startswith(("正在", "第 ", "SSH ", "已达到")):
                         self.status.set(value if kind != "log" else value.split("步原始")[0].rsplit(" | 第", 1)[0])
                 if kind == "done":
-                    self.busy = self.waiting = False
+                    self.busy = False
                     if self.closing:
                         self.root.destroy()
                         return
-                    self.go.configure(state="normal", text="预览指令")
+                    self.go.configure(state="normal", text="开始执行")
                     self.stop.configure(state="disabled")
-                    for w in (self.entry, self.shortbox, self.descentbox, self.settings):
+                    for w in (self.entry, self.settings):
                         w.configure(state="normal")
         if self.busy:
             self.elapsed.configure(text=f"本次已用 {int(time.monotonic()-self.started)} 秒")

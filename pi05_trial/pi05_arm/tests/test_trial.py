@@ -390,6 +390,64 @@ class KortexTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "蓝块接近高度越界"):
                 robot.check_approach_height(STATE, target, 0.21, field_descent=True)
 
+    def test_complete_target_retains_14_2_mm_descent_and_original_joint_endpoint(self):
+        base = Mock()
+        robot = Robot(base, None, B, None)
+        goal = STATE.copy()
+        goal[0] += math.radians(6)
+        robot.state = Mock(return_value=STATE)
+        robot.tool_height = lambda pose: 0.1844 - 0.0142 * (pose[0] / goal[0])
+        robot.settled_state = Mock(return_value=(goal, False))
+        base.ValidateWaypointList.return_value = B.WaypointValidationReport()
+        robot.execute_validated = Mock()
+        actual = robot.move_complete(goal, STATE, time.monotonic()+3, 1, 0.210, log=Mock())
+        plan, duration = robot.execute_validated.call_args.args[:2]
+        sent = [w.angular_waypoint.angles[0] for w in plan.waypoints]
+        self.assertEqual(sent, sorted(sent))
+        self.assertAlmostEqual(sent[-1], 6)
+        self.assertGreater(len(sent), 1)
+        self.assertAlmostEqual(duration, 12, places=5)
+        self.assertEqual(actual, goal)
+        self.assertIs(base.ValidateWaypointList.call_args.args[0], plan)
+        base.ValidateWaypointList.assert_called_once()
+        robot.execute_validated.assert_called_once()
+
+    def test_complete_target_rejection_never_executes_a_partial_motion(self):
+        for refusal in ("floor", "controller"):
+            with self.subTest(refusal=refusal):
+                base = Mock()
+                robot = Robot(base, None, B, None)
+                robot.state = Mock(return_value=STATE)
+                goal = STATE.copy()
+                goal[0], goal[-1] = math.radians(6), 0.8
+                robot.tool_height = lambda pose: 0.169 if refusal == "floor" and pose[0] >= goal[0] else 0.18
+                report = B.WaypointValidationReport()
+                report.trajectory_error_report.trajectory_error_elements.add(
+                    error_type=B.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_POSITION)
+                base.ValidateWaypointList.return_value = report
+                with self.assertRaisesRegex(RuntimeError, "170|Kortex 拒绝完整动作"):
+                    robot.move_complete(goal, STATE, time.monotonic()+3, 1, 0.210, log=Mock())
+                base.ExecuteWaypointTrajectory.assert_not_called()
+                base.SendGripperCommand.assert_not_called()
+                self.assertEqual(base.ValidateWaypointList.call_count, int(refusal == "controller"))
+
+    def test_complete_gripper_reaches_requested_position_over_multiple_increments(self):
+        robot = Robot(Mock(), None, B, None)
+        measured = STATE.copy()
+        target = STATE.copy()
+        target[-1] = 0.5
+        robot.state = Mock(side_effect=lambda: measured.copy())
+        robot.tool_height = Mock(return_value=0.20)
+        robot.wait_after_gripper = Mock()
+        def send(command, **_):
+            next_grip = command.gripper.finger[0].value
+            self.assertLessEqual(abs(next_grip-measured[-1]), 0.040001)
+            measured[-1] = next_grip
+        robot.base.SendGripperCommand.side_effect = send
+        arrived = robot.move_complete(target, STATE, time.monotonic()+3, 1, 0.21, log=Mock())
+        self.assertAlmostEqual(arrived[-1], 0.5, places=5)
+        self.assertEqual(robot.base.SendGripperCommand.call_count, 5)
+
     def test_field_floor_stops_before_retry_or_dispatch(self):
         base = Mock()
         robot = Robot(base, None, B, None)
