@@ -310,6 +310,21 @@ class KortexTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"1 µm"):
                 robot.check_approach_height(STATE, STATE, reference, log=Mock())
 
+    def test_sdk_float32_height_boundary(self):
+        # Exercise both signs so that quantization crosses each boundary.
+        for sign in (1, -1):
+            reference = B.Pose(z=sign * 0.2107).z
+            at_edge = B.Pose(z=sign * 0.2057).z
+            self.assertGreater(abs(reference - at_edge), 0.005)
+            robot = Robot(Mock(), None, B, object())
+            robot.tool_height = Mock(side_effect=[reference, at_edge])
+            robot.check_approach_height(STATE, STATE, reference, log=Mock())
+            # One more representable z outward at this magnitude exceeds the allowance.
+            outside = B.Pose(z=at_edge - sign * 2.0 ** -26).z
+            robot.tool_height = Mock(side_effect=[reference, outside])
+            with self.assertRaisesRegex(RuntimeError, "蓝块接近高度越界"):
+                robot.check_approach_height(STATE, STATE, reference, log=Mock())
+
     def test_blue_approach_checks_intermediate_height_before_dispatch(self):
         base = Mock()
         base.ValidateWaypointList.return_value = B.WaypointValidationReport()

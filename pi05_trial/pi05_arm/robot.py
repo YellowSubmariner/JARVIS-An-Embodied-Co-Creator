@@ -18,6 +18,13 @@ MANUAL_HANDOFF_SETTLE_SECONDS = 10.0
 MAX_HANDOFF_SPEED_DPS = 0.2
 APPROACH_HEIGHT_TOLERANCE_M = 0.005
 
+def height_roundoff_m(z):
+    """Half a binary32 spacing, for a Kortex Pose.z rounded to nearest."""
+    if abs(z) < 2.0 ** -126:
+        return 2.0 ** -150  # includes zero and subnormals
+    return math.ldexp(1.0, math.frexp(z)[1] - 25)
+
+
 def measured_state(feedback):
     motors = feedback.interconnect.gripper_feedback.motor
     joints = feedback.actuators
@@ -217,9 +224,14 @@ class Robot:
             raise ValueError("接近检查的起始参考高度无效")
         detail = (f"起始 {reference * 1000:.4f} mm，允许 [{lower * 1000:.4f}, {upper * 1000:.4f}] mm，"
                   f"本轮采样 [{bottom * 1000:.4f}, {top * 1000:.4f}] mm")
-        if bottom < lower or top > upper:
-            raise ApproachHeightError(f"蓝块接近高度越界：{detail}，低于下限 {max(0, lower-bottom)*1e6:.6g} µm，"
-                                      f"高于上限 {max(0, top-upper)*1e6:.6g} µm")
+        # Both the reference and each sampled Pose.z arrive rounded to binary32.
+        lower_roundoff = height_roundoff_m(reference) + height_roundoff_m(bottom)
+        upper_roundoff = height_roundoff_m(reference) + height_roundoff_m(top)
+        below, above = max(0.0, lower - bottom), max(0.0, top - upper)
+        detail += (f"，低于下限 {below * 1e6:.6g} µm，高于上限 {above * 1e6:.6g} µm"
+                   f"，舍入容差（下限 / 上限）{lower_roundoff * 1e6:.6g} / {upper_roundoff * 1e6:.6g} µm")
+        if below > lower_roundoff or above > upper_roundoff:
+            raise ApproachHeightError(f"蓝块接近高度越界：{detail}")
         log(f"接近高度检查通过 | {detail}", flush=True)
 
     def wait_after_gripper(self, pose, goal, *, cancel=None, log=print):

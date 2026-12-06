@@ -32,7 +32,7 @@ An Embodied Agent for Collaborative Tabletop Creation and Local Editing.
 
 ### 3. 用微调后的 π0.5 低速试抓积木
 
-[下载 Windows 现场合并版 ZIP](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-field-20261206/jarvis-field-windows.zip)，解压后双击最外层的 **开始试抓.cmd**。输入“拿起蓝色方块”后，桌面端进入保持起始高度的接近检查，夹爪保持当前位置。程序显示模型实际使用的双路图像，每轮由操作员确认。现场反馈已记录到单步位移，完整抓取仍待验证。[现场使用与排错说明](pi05_trial/README.md)
+[下载 Windows 现场合并版 ZIP](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-field-20261206-r2/jarvis-field-windows.zip)，解压后双击最外层的 **开始试抓.cmd**。输入“拿起蓝色方块”后，桌面端进入保持起始高度的接近检查，夹爪保持当前位置。程序显示模型实际使用的双路图像，每轮由操作员确认。现场反馈已记录到单步位移，完整抓取仍待验证。[现场使用与排错说明](pi05_trial/README.md)
 
 ## 技术路线
 
