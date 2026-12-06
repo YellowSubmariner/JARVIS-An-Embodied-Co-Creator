@@ -156,6 +156,7 @@ def main():
     parser.add_argument("task", nargs="?", help="原样送入模型的指令；省略时交互输入")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--execute", action="store_true", help="用实时观测循环预测并驱动机械臂")
+    group.add_argument("--local-check", action="store_true", help="只读检查现场机械臂反馈及双相机，无需云服务器")
     for name, help_text in [("check", "检查 SSH、训练产物与 GPU"),
                             ("sample", "用真实验证帧检查 CPU 预处理"),
                             ("smoke", "用真实验证帧做一次 GPU 推理")]:
@@ -185,6 +186,20 @@ def main():
         if result.stdout:
             print(json.dumps(json.loads(result.stdout), ensure_ascii=False, indent=2))
         return result.returncode
+    if args.local_check:
+        from . import windows_credentials
+        from .cameras import cameras, observe
+
+        pw = (os.environ.get("JARVIS_KORTEX_PASSWORD") or windows_credentials.load(args.ip, args.username)
+              or getpass.getpass("现场 Kortex 密码："))
+        print("正在读取 Kortex 反馈…", flush=True)
+        with connect(args.ip, args.username, pw) as robot:
+            state = robot.settled_state()
+            print(f"Kortex 已连接，7 轴已停稳，夹爪读数 {state[-1]:.1%}。正在检查双相机…", flush=True)
+            with cameras(args.top, args.wrist or f"rtsp://{args.ip}/color") as feeds:
+                observe(robot, feeds, "只读检查")
+        print("现场只读检查通过：关节、夹爪和双相机同步取样成功。")
+        return 0
     task = (args.task if args.task is not None else input("机械臂指令：")).strip()
     if not 0 < len(task) <= 512:
         parser.error("指令应为 1 至 512 个字符")

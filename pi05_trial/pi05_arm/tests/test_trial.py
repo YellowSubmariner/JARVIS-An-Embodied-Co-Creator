@@ -17,6 +17,33 @@ def actions():
 
 
 class TrialTest(unittest.TestCase):
+    def test_gripper_only_command_expiring_after_feedback_is_skipped(self):
+        robot = Robot(Mock(), None, Mock(), object())
+        robot.state = Mock(return_value=STATE)
+        target = STATE.copy()
+        target[-1] += 0.03
+        with patch("pi05_arm.robot.time.monotonic", side_effect=[0.9, 1.01]):
+            robot.move(target, STATE, 1, log=Mock())
+        robot.base.SendGripperCommand.assert_not_called()
+        robot.base.ExecuteWaypointTrajectory.assert_not_called()
+
+    def test_local_check_does_not_connect_to_policy_or_move(self):
+        from contextlib import nullcontext
+        from pi05_arm.__main__ import main
+        robot = Mock()
+        robot.settled_state.return_value = STATE
+        with patch("sys.argv", ["jarvis-arm", "--local-check"]), \
+             patch.dict("os.environ", {"JARVIS_KORTEX_PASSWORD": "fixture"}), \
+             patch("pi05_arm.__main__.connect", return_value=nullcontext(robot)), \
+             patch("pi05_arm.__main__.policy_session") as policy, \
+             patch("pi05_arm.cameras.cameras", return_value=nullcontext(())), \
+             patch("pi05_arm.cameras.observe") as observe:
+            self.assertEqual(main(), 0)
+        policy.assert_not_called()
+        observe.assert_called_once()
+        robot.move.assert_not_called()
+        robot.stop.assert_not_called()
+
     def test_circular_feedback_and_gripper(self):
         part = dict(fault_bank_a=0, fault_bank_b=0)
         grip = SimpleNamespace(**part, motor=[SimpleNamespace(position=30)])

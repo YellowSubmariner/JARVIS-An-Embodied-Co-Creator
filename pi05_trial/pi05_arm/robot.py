@@ -234,6 +234,9 @@ class Robot:
             finger = command.gripper.finger.add()
             finger.finger_identifier, finger.value = 1, grip_target
             check_cancel(cancel)
+            if time.monotonic() >= expires:
+                log("夹爪目标已过期，本轮跳过，等待重新观察。", flush=True)
+                return
             self.base.SendGripperCommand(command, options=self.options)
 
 
