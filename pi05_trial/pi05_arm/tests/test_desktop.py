@@ -26,22 +26,31 @@ class OperatorTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 desktop.connection(config)
 
-    def simulate(self, approve):
+    def simulate(self, approved_steps):
         config = desktop.defaults()
         config.update(server="test", identity="")
         cancel, accepted = threading.Event(), threading.Event()
         robot = Mock()
+        robot.tool_height.return_value = 0.2145
         state = [0.] * 8
-        outputs = [[state[:] for _ in range(50)] for _ in range(2)]
+        outputs = [[state[:] for _ in range(50)] for _ in range(approved_steps + 1)]
         outputs[0][9][0] = -0.02
-        outputs[1][9][0] = 0.02
+        for output in outputs[1:]:
+            output[9][0] = 0.02
         predict = Mock(side_effect=outputs)
         seen = []
+        observed_rounds = []
+        reviewed_rounds = []
         def post(kind, value):
             seen.append(kind)
+            if kind == "photos":
+                observed_rounds.append(value[0])
+            if kind == "review_photos":
+                reviewed_rounds.append(value[0])
             if kind == "confirm":
-                robot.move.assert_not_called()
-                if approve:
+                self.assertEqual(robot.move.call_count, value)
+                self.assertFalse(accepted.is_set())
+                if value < approved_steps:
                     accepted.set()
                 else:
                     cancel.set()
@@ -51,25 +60,26 @@ class OperatorTest(unittest.TestCase):
              patch.object(desktop, "connect", return_value=nullcontext(robot)), \
              patch.object(desktop, "thumbnails", return_value=[]), \
              patch("pi05_arm.cameras.observe", side_effect=lambda *_: ({"state":state}, time.monotonic())):
-            args = (config, "拿起蓝色方块", "dummy", 1, cancel, accepted, post)
-            if approve:
+            args = (config, "拿起蓝色方块", "dummy", cancel, accepted, post)
+            with self.assertRaises(InterruptedError):
                 desktop.trial(*args)
-                robot.move.assert_called_once()
+            self.assertEqual(robot.move.call_count, approved_steps)
+            self.assertEqual(predict.call_count, approved_steps + 1)
+            if approved_steps:
                 self.assertGreater(robot.move.call_args.args[0][0], 0)
-                robot.stop.assert_called_once()
-            else:
-                with self.assertRaises(InterruptedError):
-                    desktop.trial(*args)
-                robot.move.assert_not_called()
+                self.assertEqual(robot.move.call_args.kwargs["approach_height"], 0.2145)
+            robot.stop.assert_not_called()
             session.assert_called_once()
         self.assertLess(seen.index("photos"), seen.index("confirm"))
         self.assertLess(seen.index("plan"), seen.index("confirm"))
+        self.assertEqual(observed_rounds, list(range(approved_steps + 1)))
+        self.assertEqual(reviewed_rounds, list(range(1, approved_steps + 1)))
 
     def test_cancel_preview(self):
-        self.simulate(False)
+        self.simulate(0)
 
-    def test_approve_reobserves_and_uses_one_model(self):
-        self.simulate(True)
+    def test_two_separate_approvals_use_one_model(self):
+        self.simulate(2)
 
     def test_cancel_during_waypoint(self):
         try:

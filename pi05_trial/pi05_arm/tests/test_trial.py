@@ -2,12 +2,13 @@
 import math
 import time
 import unittest
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from blue_replay import compare_episode, windows
 from pi05_arm.__main__ import run
-from pi05_arm.robot import ArmInMotion, measured_state, target_for, waypoint_duration, Robot
+from pi05_arm.robot import measured_state, target_for, waypoint_duration, Robot
 
 STATE = [math.radians(x) for x in (0, 340, 180, 214, 0, 310, 90)] + [0.3]
 
@@ -31,7 +32,8 @@ class TrialTest(unittest.TestCase):
         from contextlib import nullcontext
         from pi05_arm.__main__ import main
         robot = Mock()
-        robot.settled_state.return_value = STATE
+        robot.state.return_value = STATE
+        robot.settled_state.return_value = (STATE, False)
         with patch("sys.argv", ["jarvis-arm", "--local-check"]), \
              patch.dict("os.environ", {"JARVIS_KORTEX_PASSWORD": "fixture"}), \
              patch("pi05_arm.__main__.connect", return_value=nullcontext(robot)), \
@@ -207,10 +209,22 @@ except ImportError:
 
 @unittest.skipIf(B is None, "requires the team's Kortex SDK")
 class KortexTest(unittest.TestCase):
-    def exercise(self, event):
+    @staticmethod
+    def feedback(state, mode):
+        no_fault = dict(fault_bank_a=0, fault_bank_b=0)
+        gripper = SimpleNamespace(**no_fault, motor=[SimpleNamespace(position=state[-1] * 100)])
+        return SimpleNamespace(
+            base=SimpleNamespace(active_state=mode, **no_fault),
+            interconnect=SimpleNamespace(gripper_feedback=gripper, **no_fault),
+            actuators=[SimpleNamespace(position=math.degrees(angle) % 360, velocity=0, **no_fault)
+                       for angle in state[:7]],
+        )
+
+    def exercise(self, event, post_modes, *, expect_grip=True):
         base = Mock()
         base.ValidateWaypointList.return_value = B.WaypointValidationReport()
-        robot = Robot(base, None, B, object())
+        cyclic = Mock()
+        robot = Robot(base, cyclic, B, object())
         target = STATE.copy()
         target[0], target[-1] = math.radians(-1.5), 0.4
         # The arm drifted +0.4° since observation. The actual command may only move
@@ -219,7 +233,17 @@ class KortexTest(unittest.TestCase):
         current[0] = math.radians(0.4)
         arrived = STATE.copy()
         arrived[0], arrived[-1] = math.radians(-1.1), 0.28
-        robot.state = Mock(side_effect=[current, ArmInMotion(), arrived, arrived, arrived])
+        ready = B.ARMSTATE_SERVOING_READY
+        grip_feedback = []
+        if event == B.ACTION_END and expect_grip:
+            manual = B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED
+            gripping = [*arrived[:7], 0.32]
+            grip_feedback = [self.feedback(arrived, ready)] * 3 + [self.feedback(gripping, manual)] + [
+                self.feedback(gripping, ready)
+            ] * 3
+        cyclic.RefreshFeedback.side_effect = (
+            [self.feedback(current, ready)] + [self.feedback(arrived, mode) for mode in post_modes] + grip_feedback
+        )
 
         def subscribe(callback, *_args, **_kwargs):
             self.notify = callback
@@ -240,10 +264,21 @@ class KortexTest(unittest.TestCase):
                 robot.move(target, STATE, time.monotonic() + 3, speed=1)
             base.SendGripperCommand.assert_not_called()
         else:
-            robot.move(target, STATE, time.monotonic() + 3, speed=1)
-            cmd = base.SendGripperCommand.call_args.args[0]
-            self.assertEqual(cmd.mode, B.GRIPPER_POSITION)
-            self.assertAlmostEqual(cmd.gripper.finger[0].value, 0.32)
+            log = Mock()
+            robot.move(target, STATE, time.monotonic() + 3, speed=1, log=log)
+            self.assertEqual(cyclic.RefreshFeedback.call_count, 1 + len(post_modes) + len(grip_feedback))
+            messages = [call.args[0] for call in log.call_args_list]
+            self.assertLess(messages.index("航点已下发给 Kortex"), messages.index("已收到 Kortex 航点结束通知"))
+            if B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED in post_modes:
+                self.assertTrue(any(line.startswith("机械臂已恢复就绪 (7)") for line in messages))
+            if expect_grip:
+                cmd = base.SendGripperCommand.call_args.args[0]
+                self.assertEqual(cmd.mode, B.GRIPPER_POSITION)
+                self.assertAlmostEqual(cmd.gripper.finger[0].value, 0.32)
+                self.assertTrue(any(line.startswith("夹爪已停稳，控制器已就绪 (7)") for line in messages))
+            else:
+                base.SendGripperCommand.assert_not_called()
+                self.assertTrue(any("本轮夹爪目标已丢弃" in line for line in messages))
         base.Unsubscribe.assert_called_once()
 
     def test_controller_rejection_never_dispatches(self):
@@ -264,13 +299,116 @@ class KortexTest(unittest.TestCase):
         self.assertEqual(list(point.maximum_velocities), [2] * 7)
         self.assertEqual(point.duration, 3)
 
-    @patch("pi05_arm.robot.time.sleep")
-    @patch("pi05_arm.robot.time.monotonic", side_effect=[0, 0, 0.1, 0.2, 1.6])
-    def test_transient_ready_does_not_complete_settling(self, _clock, _sleep):
+    def test_approach_band_includes_edges_and_rejects_sub_display_crossings(self):
         robot = Robot(Mock(), None, B, object())
-        robot.state = Mock(side_effect=[STATE, ArmInMotion(), STATE])
+        reference = 0.2107
+        for sign in (-1, 1):
+            edge = reference + sign * 0.005
+            robot.tool_height = Mock(side_effect=[reference, edge])
+            robot.check_approach_height(STATE, STATE, reference, log=Mock())
+            robot.tool_height = Mock(side_effect=[reference, edge + sign * 0.000001])
+            with self.assertRaisesRegex(RuntimeError, r"1 µm"):
+                robot.check_approach_height(STATE, STATE, reference, log=Mock())
+
+    def test_blue_approach_checks_intermediate_height_before_dispatch(self):
+        base = Mock()
+        base.ValidateWaypointList.return_value = B.WaypointValidationReport()
+        base.ComputeForwardKinematics.side_effect = [
+            SimpleNamespace(z=z) for z in (0.2145, 0.2415, 0.2145, 0.2145, 0.2415)
+        ]
+        robot = Robot(base, None, B, object())
+        robot.state = Mock(return_value=STATE)
+        target = STATE.copy()
+        target[0] += math.radians(2)
+        with self.assertRaisesRegex(RuntimeError, "蓝块接近高度越界"):
+            robot.move(target, STATE, time.monotonic() + 3, reach=True, approach_height=0.2145)
+        base.ExecuteWaypointTrajectory.assert_not_called()
+        base.SendGripperCommand.assert_not_called()
+
+    def test_blue_approach_keeps_gripper_still(self):
+        base = Mock()
+        robot = Robot(base, None, B, object())
+        robot.state = Mock(return_value=STATE)
+        target = STATE.copy()
+        target[-1] += 0.03
+        robot.move(target, STATE, time.monotonic() + 3, approach_height=0.2145, log=Mock())
+        base.ExecuteWaypointTrajectory.assert_not_called()
+        base.SendGripperCommand.assert_not_called()
+
+    @patch("pi05_arm.robot.time.sleep")
+    @patch("pi05_arm.robot.time.monotonic", side_effect=[0, 0, 0.1, 0.2, 3.1])
+    def test_transient_ready_does_not_complete_settling(self, _clock, _sleep):
+        cyclic = Mock()
+        ready = self.feedback(STATE, B.ARMSTATE_SERVOING_READY)
+        moving = self.feedback(STATE, B.ARMSTATE_SERVOING_PLAYING_SEQUENCE)
+        cyclic.RefreshFeedback.side_effect = [ready, moving, ready]
+        robot = Robot(Mock(), cyclic, B, object())
         with self.assertRaises(TimeoutError):
-            robot.settled_state()
+            robot.settled_state(STATE, STATE[-1])
+
+    def test_manual_mode_before_waypoint_blocks_dispatch(self):
+        base, cyclic = Mock(), Mock()
+        cyclic.RefreshFeedback.return_value = self.feedback(STATE, B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED)
+        robot = Robot(base, cyclic, B, object())
+        target = STATE.copy()
+        target[0] += math.radians(1)
+        with self.assertRaisesRegex(RuntimeError, r"静止状态 \(9\)"):
+            robot.move(target, STATE, time.monotonic() + 3)
+        base.ValidateWaypointList.assert_not_called()
+        base.ExecuteWaypointTrajectory.assert_not_called()
+        base.SendGripperCommand.assert_not_called()
+
+    @patch("pi05_arm.robot.time.sleep")
+    def test_manual_handoff_aborts_on_pose_change(self, _sleep):
+        cyclic = Mock()
+        moved = STATE.copy()
+        moved[0] += math.radians(0.3)
+        cyclic.RefreshFeedback.side_effect = [
+            self.feedback(STATE, B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED),
+            self.feedback(moved, B.ARMSTATE_SERVOING_READY),
+        ]
+        robot = Robot(Mock(), cyclic, B, object())
+        with self.assertRaisesRegex(RuntimeError, "姿态或夹爪发生变化"):
+            robot.settled_state(STATE, STATE[-1], log=Mock())
+
+    @patch("pi05_arm.robot.time.sleep")
+    @patch("pi05_arm.robot.time.monotonic", side_effect=[0, 0, 0.1, 3.1, 10.1])
+    def test_persistent_manual_handoff_times_out(self, _clock, _sleep):
+        cyclic = Mock()
+        cyclic.RefreshFeedback.return_value = self.feedback(STATE, B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED)
+        robot = Robot(Mock(), cyclic, B, object())
+        with self.assertRaisesRegex(TimeoutError, "等待 10 秒.*最后状态 9"):
+            robot.settled_state(STATE, STATE[-1], log=Mock())
+
+    @patch("pi05_arm.robot.time.sleep")
+    def test_manual_handoff_can_be_cancelled(self, _sleep):
+        cyclic = Mock()
+        cyclic.RefreshFeedback.return_value = self.feedback(STATE, B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED)
+        cancel = Event()
+        log = Mock(side_effect=lambda *_args, **_kwargs: cancel.set())
+        robot = Robot(Mock(), cyclic, B, object())
+        with self.assertRaises(InterruptedError):
+            robot.settled_state(STATE, STATE[-1], cancel=cancel, log=log)
+        cyclic.RefreshFeedback.assert_called_once()
+
+    @patch("pi05_arm.robot.time.sleep")
+    @patch("pi05_arm.robot.time.monotonic", side_effect=[0, 0, 0.1, 10.1])
+    def test_gripper_wait_stops_when_controller_stays_manual(self, _clock, _sleep):
+        cyclic = Mock()
+        moved = [*STATE[:7], 0.32]
+        cyclic.RefreshFeedback.return_value = self.feedback(moved, B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED)
+        robot = Robot(Mock(), cyclic, B, object())
+        with self.assertRaisesRegex(TimeoutError, "夹爪动作后未确认停稳就绪.*最后状态 9"):
+            robot.wait_after_gripper(STATE, 0.32, log=Mock())
+
+    def test_gripper_wait_rejects_arm_movement(self):
+        cyclic = Mock()
+        moved = STATE.copy()
+        moved[0] += math.radians(0.3)
+        cyclic.RefreshFeedback.return_value = self.feedback(moved, B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED)
+        robot = Robot(Mock(), cyclic, B, object())
+        with self.assertRaisesRegex(RuntimeError, "夹爪动作后检测到机械臂姿态变化"):
+            robot.wait_after_gripper(STATE, 0.32, log=Mock())
 
     def test_reach_wire_limit_after_drift(self):
         base = Mock()
@@ -290,16 +428,24 @@ class KortexTest(unittest.TestCase):
         base.ExecuteWaypointTrajectory.assert_not_called()
 
     def test_signed_limit_revalidates_and_only_executes_accepted_point(self):
-        base = Mock()
-        robot = Robot(base, None, B, object())
+        base, cyclic = Mock(), Mock()
+        robot = Robot(base, cyclic, B, object())
         current = STATE.copy()
         current[3] = math.radians(214.0)  # -146°, a synthetic in-range starting pose
         target = current.copy()
         target[3], target[-1] = math.radians(211.81078), 0.34
-        expected = (math.degrees(current[3]) - 360 - 147.8231) / 2
+        shortened_j4 = (math.degrees(current[3]) - 360 - 147.8231) / 2
+        expected = (shortened_j4 - 146) / 2
+        base.ComputeForwardKinematics.side_effect = [
+            SimpleNamespace(z=z) for z in (0.2107, 0.2056, 0.2107, 0.20815)
+        ]
         arrived = current.copy()
         arrived[3], arrived[-1] = math.radians(expected + 360), 0.28
-        robot.state = Mock(side_effect=[current, arrived, arrived, arrived])
+        cyclic.RefreshFeedback.side_effect = (
+            [self.feedback(current, B.ARMSTATE_SERVOING_READY)]
+            + [self.feedback(arrived, B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED)]
+            + [self.feedback(arrived, B.ARMSTATE_SERVOING_READY)] * 3
+        )
         inspected = []
 
         def validate(traj, **_):
@@ -325,10 +471,11 @@ class KortexTest(unittest.TestCase):
         base.ValidateWaypointList.side_effect = validate
         base.OnNotificationActionTopic.side_effect = subscribe
         base.ExecuteWaypointTrajectory.side_effect = execute
-        robot.move(target, current, time.monotonic()+3, speed=1, reach=True)
-        self.assertEqual(len(inspected), 2)
+        robot.move(target, current, time.monotonic()+3, speed=1, reach=True, approach_height=0.2107)
+        self.assertEqual(len(inspected), 3)
         self.assertAlmostEqual(inspected[0][0], -148.18922, places=4)
-        self.assertAlmostEqual(inspected[1][0], expected, places=4)
+        self.assertAlmostEqual(inspected[1][0], shortened_j4, places=4)
+        self.assertAlmostEqual(inspected[2][0], expected, places=4)
         self.assertEqual(inspected[0][1], inspected[1][1])
         base.ExecuteWaypointTrajectory.assert_called_once()
         base.SendGripperCommand.assert_not_called()
@@ -367,7 +514,19 @@ class KortexTest(unittest.TestCase):
         self.assertIsNone(feasible_fraction(mixed, code, start, target))
 
     def test_kortex_endpoint_and_grip(self):
-        self.exercise(B.ACTION_END)
+        self.exercise(B.ACTION_END, [B.ARMSTATE_SERVOING_PLAYING_SEQUENCE] + [B.ARMSTATE_SERVOING_READY] * 3)
+
+    def test_short_manual_handoff_then_three_ready_reads(self):
+        manual = B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED
+        ready = B.ARMSTATE_SERVOING_READY
+        self.exercise(B.ACTION_END, [manual, ready, manual, ready, ready, ready])
+
+    @patch("pi05_arm.robot.time.sleep")
+    @patch("pi05_arm.robot.time.monotonic", side_effect=[0, 0.01, 0.02, 0.03, 0.04, 0.05, 3.15, 4.1, 4.15, 4.2, 4.2])
+    def test_slow_manual_handoff_discards_old_grip_target(self, _clock, _sleep):
+        manual = B.ARMSTATE_SERVOING_MANUALLY_CONTROLLED
+        ready = B.ARMSTATE_SERVOING_READY
+        self.exercise(B.ACTION_END, [manual, manual, ready, ready, ready], expect_grip=False)
 
     def test_aborted_waypoint_skips_grip(self):
-        self.exercise(B.ACTION_ABORT)
+        self.exercise(B.ACTION_ABORT, [])

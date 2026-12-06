@@ -13,7 +13,10 @@ MAX_SPEED_DPS = 2.0
 MIN_SPEED_DPS = 0.5
 MIN_DURATION_S = 3.0
 MAX_GRIP_STEP = 0.04
-
+WAYPOINT_SETTLE_SECONDS = 3.0
+MANUAL_HANDOFF_SETTLE_SECONDS = 10.0
+MAX_HANDOFF_SPEED_DPS = 0.2
+APPROACH_HEIGHT_TOLERANCE_M = 0.005
 
 def measured_state(feedback):
     motors = feedback.interconnect.gripper_feedback.motor
@@ -119,6 +122,10 @@ class ArmInMotion(RuntimeError):
     """Transient state between a waypoint notification and stationary feedback."""
 
 
+class ApproachHeightError(RuntimeError):
+    """A proposed approach segment exceeds the configured height band."""
+
+
 class Robot:
     def __init__(self, base, cyclic, pb, options):
         self.base, self.cyclic, self.pb, self.options = base, cyclic, pb, options
@@ -136,24 +143,122 @@ class Robot:
             raise ArmInMotion("机械臂仍在运动")
         return state
 
-    def settled_state(self):
-        deadline = time.monotonic() + 1.5
-        steady = 0
+    def settled_state(self, target, grip_before, *, cancel=None, log=print):
+        started = time.monotonic()
+        deadline = started + WAYPOINT_SETTLE_SECONDS
+        ready_reads = 0
+        handoff_pose = None
+        mode = None
+        ready = self.pb.ARMSTATE_SERVOING_READY
+        manual = self.pb.ARMSTATE_SERVOING_MANUALLY_CONTROLLED
+        playing = self.pb.ARMSTATE_SERVOING_PLAYING_SEQUENCE
         while time.monotonic() < deadline:
-            try:
-                state = self.state()
-                steady += 1
-                if steady == 3 and time.monotonic() <= deadline:
-                    return state
-            except ArmInMotion:
-                steady = 0
-            time.sleep(0.03)
-        raise TimeoutError("航点结束后未连续三次读到就绪且停稳的反馈")
+            check_cancel(cancel)
+            feedback = self.cyclic.RefreshFeedback(options=self.options)
+            mode = feedback.base.active_state
+            if mode not in (ready, manual, playing):
+                raise RuntimeError(f"航点结束后机械臂状态异常 ({mode})")
+            state = measured_state(feedback)
+            speeds = [joint.velocity for joint in feedback.actuators]
+            if not all(map(math.isfinite, speeds)):
+                raise ValueError("关节速度反馈无效")
+            max_speed = max(map(abs, speeds))
+
+            if mode == manual and handoff_pose is None:
+                handoff_pose = state
+                deadline = started + MANUAL_HANDOFF_SETTLE_SECONDS
+                log(f"正在等待机械臂从状态 9 恢复就绪（航点结束后最多 {MANUAL_HANDOFF_SETTLE_SECONDS:g} 秒）…", flush=True)
+            if handoff_pose is not None and (
+                mode == playing or max_speed > MAX_HANDOFF_SPEED_DPS
+                or difference_deg(state, handoff_pose) > 0.2
+                or abs(state[-1] - grip_before) > 0.025
+                or difference_deg(state, target) > 0.8
+            ):
+                raise RuntimeError("航点结束后恢复就绪期间姿态或夹爪发生变化，本轮中止")
+
+            ready_reads = ready_reads + 1 if mode == ready and max_speed <= 1 else 0
+            if ready_reads == 3:
+                ready_at = time.monotonic()
+                if ready_at > deadline:
+                    break
+                check_cancel(cancel)
+                elapsed = ready_at - started
+                if handoff_pose is not None:
+                    log(f"机械臂已恢复就绪 (7) | 航点结束后等待 {elapsed:.2f} 秒", flush=True)
+                return state, elapsed > WAYPOINT_SETTLE_SECONDS
+            time.sleep(0.05)
+        raise TimeoutError(f"航点结束后等待 {deadline - started:g} 秒，未连续三次读到就绪且停稳的反馈（最后状态 {mode}），本轮中止")
 
     def stop(self):
         self.base.Stop(options=self.options)
 
-    def move(self, target, origin, expires, speed=MAX_SPEED_DPS, *, reach=False, cancel=None, log=print):
+    def tool_height(self, pose):
+        angles = self.pb.JointAngles()
+        for axis, value in enumerate(pose[:7]):
+            angles.joint_angles.add(joint_identifier=axis, value=math.degrees(value) % 360)
+        z = self.base.ComputeForwardKinematics(angles, options=self.options).z
+        if not math.isfinite(z):
+            raise ValueError("Kortex 返回的末端高度无效")
+        return z
+
+    def check_approach_height(self, current, target, reference, *, cancel=None, log=print):
+        # Check sampled positions of the proposed joint segment, not the physical clearance.
+        divisions = max(1, math.ceil(difference_deg(current, target)))
+        bottom = top = self.tool_height(current)
+        for step in range(1, divisions + 1):
+            check_cancel(cancel)
+            fraction = step / divisions
+            pose = [q + fraction * (t - q) for q, t in zip(current[:7], target[:7])]
+            height = self.tool_height(pose)
+            bottom, top = min(bottom, height), max(top, height)
+        lower = reference - APPROACH_HEIGHT_TOLERANCE_M
+        upper = reference + APPROACH_HEIGHT_TOLERANCE_M
+        if not math.isfinite(reference):
+            raise ValueError("接近检查的起始参考高度无效")
+        detail = (f"起始 {reference * 1000:.4f} mm，允许 [{lower * 1000:.4f}, {upper * 1000:.4f}] mm，"
+                  f"本轮采样 [{bottom * 1000:.4f}, {top * 1000:.4f}] mm")
+        if bottom < lower or top > upper:
+            raise ApproachHeightError(f"蓝块接近高度越界：{detail}，低于下限 {max(0, lower-bottom)*1e6:.6g} µm，"
+                                      f"高于上限 {max(0, top-upper)*1e6:.6g} µm")
+        log(f"接近高度检查通过 | {detail}", flush=True)
+
+    def wait_after_gripper(self, pose, goal, *, cancel=None, log=print):
+        deadline = time.monotonic() + MANUAL_HANDOFF_SETTLE_SECONDS
+        ready = self.pb.ARMSTATE_SERVOING_READY
+        manual = self.pb.ARMSTATE_SERVOING_MANUALLY_CONTROLLED
+        first_grip = last_grip = pose[-1]
+        grip_low, grip_high = sorted((first_grip, goal))
+        mode = None
+        ready_reads = 0
+        log("正在等待夹爪动作完成、控制器恢复就绪…", flush=True)
+        while time.monotonic() < deadline:
+            check_cancel(cancel)
+            feedback = self.cyclic.RefreshFeedback(options=self.options)
+            mode = feedback.base.active_state
+            if mode not in (ready, manual):
+                raise RuntimeError(f"夹爪动作后机械臂状态异常 ({mode})")
+            state = measured_state(feedback)
+            if difference_deg(state, pose) > 0.2 or any(
+                not math.isfinite(j.velocity) or abs(j.velocity) > MAX_HANDOFF_SPEED_DPS
+                for j in feedback.actuators
+            ):
+                raise RuntimeError("夹爪动作后检测到机械臂姿态变化，本轮中止")
+            grip = state[-1]
+            if not grip_low - 0.01 <= grip <= grip_high + 0.01:
+                raise RuntimeError(f"夹爪实际位置超出本轮指令范围（实测 {grip:.2%}）")
+            responded = abs(grip - first_grip) >= 0.005 or abs(grip - goal) <= 0.005
+            settled = abs(grip - last_grip) <= 0.002
+            ready_reads = ready_reads + 1 if mode == ready and responded and settled else 0
+            last_grip = grip
+            if ready_reads == 3 and time.monotonic() <= deadline:
+                check_cancel(cancel)
+                log(f"夹爪已停稳，控制器已就绪 (7) | 实测 {grip:.2%} | 目标 {goal:.2%}", flush=True)
+                return
+            time.sleep(0.05)
+        raise TimeoutError(f"夹爪动作后未确认停稳就绪（最后状态 {mode}，实测 {last_grip:.2%}，目标 {goal:.2%}）")
+
+    def move(self, target, origin, expires, speed=MAX_SPEED_DPS, *, reach=False, cancel=None, log=print,
+             approach_height=None):
         current = self.state()
         if difference_deg(current, origin) > 0.75 or abs(current[-1] - origin[-1]) > 0.04:
             raise ValueError("推理期间实测姿态发生变化")
@@ -187,6 +292,26 @@ class Robot:
                 retry = self.base.ValidateWaypointList(trajectory, options=self.options)
                 if retry.trajectory_error_report.trajectory_error_elements:
                     raise RuntimeError(f"Kortex 拒绝缩短后的航点\n{retry.trajectory_error_report}")
+            if approach_height is not None:
+                try:
+                    self.check_approach_height(current, target, approach_height, cancel=cancel, log=log)
+                except ApproachHeightError as exc:
+                    log(f"当前候选未通过高度检查 | {exc}", flush=True)
+                    if distance / 2 <= 0.15:
+                        raise
+                    target = [(q + t) / 2 for q, t in zip(current[:7], target[:7])] + [current[-1]]
+                    distance = difference_deg(current, target)
+                    log(f"按高度缩短一半后复检 | 最大关节位移 {distance:.3f}°", flush=True)
+                    self.check_approach_height(current, target, approach_height, cancel=cancel, log=log)
+                    point.angles[:] = waypoint_angles(target)
+                    check_cancel(cancel)
+                    if time.monotonic() > expires:
+                        raise TimeoutError("高度缩短航点重新校验前预测已过期")
+                    retry = self.base.ValidateWaypointList(trajectory, options=self.options)
+                    if retry.trajectory_error_report.trajectory_error_elements:
+                        raise RuntimeError(f"Kortex 拒绝按高度缩短后的航点\n{retry.trajectory_error_report}")
+                    shortened = True
+                    log(f"{exc}；已缩短一半并通过两项复检。", flush=True)
             events = Queue()
 
             def on_action(n):
@@ -200,6 +325,7 @@ class Robot:
                     raise TimeoutError("预测已过期")
                 check_cancel(cancel)
                 self.base.ExecuteWaypointTrajectory(trajectory, options=self.options)
+                log("航点已下发给 Kortex", flush=True)
                 until = time.monotonic() + point.duration + 4
                 while True:
                     check_cancel(cancel)
@@ -213,17 +339,28 @@ class Robot:
                         continue
                 if event.action_event != self.pb.ACTION_END:
                     raise RuntimeError(f"Kortex 中止了航点\n{event}")
+                log("已收到 Kortex 航点结束通知", flush=True)
             finally:
                 self.base.Unsubscribe(handle, options=self.options)
         elif time.monotonic() > expires:
             raise TimeoutError("预测已过期")
-        current = self.settled_state() if distance > 0.15 else self.state()
+        settled_late = False
+        if distance > 0.15:
+            current, settled_late = self.settled_state(target, current[-1], cancel=cancel, log=log)
+        else:
+            current = self.state()
         if difference_deg(current, target) > 0.8:
             raise RuntimeError("实测关节未到达本轮航点")
         log(f"到位反馈 | 最大实测关节位移 {difference_deg(origin, current):.2f}° | "
               f"目标误差 {difference_deg(current, target):.2f}°", flush=True)
         if shortened:
             log("仅完成缩短航点，本轮夹爪跳过，下一轮重新观察。", flush=True)
+            return
+        if settled_late:
+            log("就绪恢复较慢，本轮夹爪目标已丢弃；下一轮重新取图后再预测", flush=True)
+            return
+        if approach_height is not None:
+            log("蓝块接近检查：夹爪保持当前位置。", flush=True)
             return
         grip_target = limited_grip(target[-1], current[-1])
         send_grip = abs(current[-1] - grip_target) > 0.01
@@ -238,6 +375,7 @@ class Robot:
                 log("夹爪目标已过期，本轮跳过，等待重新观察。", flush=True)
                 return
             self.base.SendGripperCommand(command, options=self.options)
+            self.wait_after_gripper(current, grip_target, cancel=cancel, log=log)
 
 
 @contextmanager

@@ -89,15 +89,18 @@ def policy_session(args, *, cancel=None, log=print):
 
 
 def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, reach=False, preview_first=False,
-        confirm=None, cancel=None, log=print, show_observation=None, show_plan=None, horizon=WINDOW):
+        confirm=None, confirm_next=None, cancel=None, log=print, show_observation=None, show_plan=None, horizon=WINDOW,
+        approach_only=False):
     from .cameras import observe
+    approach_height = None
 
     def propose(seq, timeout):
+        nonlocal approach_height
         check_cancel(cancel)
         start = time.monotonic()
         sample, observed_at = observe(robot, feeds, task)
-        if seq == 0 and show_observation:
-            show_observation(sample)
+        if show_observation:
+            show_observation(seq, sample)
         sent = time.monotonic()
         check_cancel(cancel)
         actions = predict(sample, seq, timeout)
@@ -107,6 +110,10 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
             target = target_for(actions, origin, reach=reach, horizon=horizon)
         except ValueError as exc:
             raise ValueError(f"第 {seq} 轮，{horizon}步窗口拒收：{exc}") from exc
+        if approach_only and approach_height is None:
+            approach_height = robot.tool_height(origin)
+            log(f"蓝块接近检查 | 本次起始末端高度 {approach_height * 1000:.1f} mm", flush=True)
+            log(f"预览末端高度 | 目标 {robot.tool_height(target) * 1000:.1f} mm", flush=True)
         distance = difference_deg(origin, target)
         if seq == 0 and show_plan:
             show_plan(distance, origin[-1], target[-1])
@@ -142,8 +149,17 @@ def run(task, robot, feeds, predict, execute, rounds, speed=MAX_SPEED_DPS, *, re
                 check_cancel(cancel)
                 moving = True
                 started = time.monotonic()
-                robot.move(target, origin, observed_at + 3, speed, reach=reach, cancel=cancel, log=log)
+                robot.move(target, origin, observed_at + 3, speed, reach=reach, cancel=cancel, log=log,
+                           approach_height=approach_height)
                 log(f"执行与到位反馈 {time.monotonic()-started:.2f}s", flush=True)
+                if confirm_next is not None:
+                    # move() confirmed the arm and any gripper command had settled.
+                    moving = False
+                    if n < rounds:
+                        check_cancel(cancel)
+                        review, _ = observe(robot, feeds, task)
+                        if not confirm_next(n, review):
+                            return
         if execute:
             log("已达到轮数上限。请根据积木是否被夹起并离开桌面判定结果。")
     finally:
@@ -161,6 +177,8 @@ def main():
                             ("sample", "用真实验证帧检查 CPU 预处理"),
                             ("smoke", "用真实验证帧做一次 GPU 推理")]:
         group.add_argument("--" + name, dest="mode", action="store_const", const=name, help=help_text)
+    group.add_argument("--record-blue-hover", metavar="JSON", help="只读记录蓝块上方的示教位姿")
+    group.add_argument("--preview-blue-approach", metavar="JSON", help="只读校验朝示教点的第一段定高横移")
     parser.add_argument("--reach", action="store_true", help="按实际位移分配航点时长，单轮最多 4°")
     parser.add_argument("--preview-first", action="store_true", help="同一次模型加载先预览，现场确认后重新取图执行")
     parser.add_argument("--horizon", choices=(5, 10), type=int, default=WINDOW, help="预测检查与取目标使用同一窗口，五步为试验选项")
@@ -176,6 +194,9 @@ def main():
     args = parser.parse_args()
     if args.preview_first and not args.execute:
         parser.error("--preview-first 需配合 --execute")
+    if args.record_blue_hover or args.preview_blue_approach:
+        from .approach_preview import run as run_approach_preview
+        return run_approach_preview(args.ip, args.username, record=args.record_blue_hover, goal=args.preview_blue_approach)
     if not MIN_SPEED_DPS <= args.joint_speed <= MAX_SPEED_DPS:
         parser.error(f"--joint-speed 范围为 {MIN_SPEED_DPS}–{MAX_SPEED_DPS} °/s")
     invalid_port = args.port is not None and not 1 <= args.port <= 65535
@@ -194,7 +215,8 @@ def main():
               or getpass.getpass("现场 Kortex 密码："))
         print("正在读取 Kortex 反馈…", flush=True)
         with connect(args.ip, args.username, pw) as robot:
-            state = robot.settled_state()
+            initial = robot.state()
+            state, _ = robot.settled_state(initial, initial[-1])
             print(f"Kortex 已连接，7 轴已停稳，夹爪读数 {state[-1]:.1%}。正在检查双相机…", flush=True)
             with cameras(args.top, args.wrist or f"rtsp://{args.ip}/color") as feeds:
                 observe(robot, feeds, "只读检查")

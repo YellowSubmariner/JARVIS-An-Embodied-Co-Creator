@@ -32,15 +32,7 @@ An Embodied Agent for Collaborative Tabletop Creation and Local Editing.
 
 ### 3. 用微调后的 π0.5 低速试抓积木
 
-本分支包含 J4 目标位置超限的修复。现场出现 `INVALID_JOINT_POSITION` 时，请使用本分支源码和[本次现场报错与修复说明](pi05_trial/README.md#本次现场报错与修复)。下方旧发布包不包含此改动。
-
-在连接 Kinova 的 Windows 电脑上解压[独立试跑包](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-trial-v0.1.0/jarvis-arm-windows.zip)，或复制仓库中的 [pi05_trial 文件夹](pi05_trial/)。输入“拿起蓝色方块”后，云端 π0.5 根据双相机与关节反馈预测动作，Windows 用 Kortex SDK 逐个执行短航点。请先按[现场试跑 README](pi05_trial/README.md) 配置 SSH、验证模型并预览现场目标。
-
-在该文件夹的 PowerShell 中，首次运动用以下单轮命令。每关节速度上限为 1°/s，整轮每个关节最多移动 1.5°，关节航点时长为 6 秒。确认运动方向后可以去掉 `--rounds 1` 再试完整抓取。
-
-```powershell
-.\jarvis-arm.cmd --execute --joint-speed 1 --rounds 1 "拿起蓝色方块"
-```
+[下载 Windows 现场合并版 ZIP](https://github.com/YellowSubmariner/JARVIS-An-Embodied-Co-Creator/releases/download/pi05-field-20261206/jarvis-field-windows.zip)，解压后双击最外层的 **开始试抓.cmd**。输入“拿起蓝色方块”后，桌面端进入保持起始高度的接近检查，夹爪保持当前位置。程序显示模型实际使用的双路图像，每轮由操作员确认。现场反馈已记录到单步位移，完整抓取仍待验证。[现场使用与排错说明](pi05_trial/README.md)
 
 ## 技术路线
 

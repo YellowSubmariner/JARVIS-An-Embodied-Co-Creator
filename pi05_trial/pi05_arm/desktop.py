@@ -62,16 +62,29 @@ def thumbnails(sample):
     return photos
 
 
-def trial(config, task, password, rounds, cancel, approved, post, *, horizon=10):
+def trial(config, task, password, cancel, approved, post, *, horizon=10):
     def log(line, **_):
         post("log", line)
 
-    def confirm():
-        post("confirm", None)
-        while not approved.wait(0.1):
+    def confirm(completed=0, review=None):
+        approved.clear()
+        if review is not None:
+            post("review_photos", (completed, thumbnails(review)))
+            post("plan", "")
+        post("confirm", completed)
+        deadline = time.monotonic() + 120
+        next_feedback = time.monotonic() + 2
+        while True:
             check_cancel(cancel)
-        check_cancel(cancel)
-        return True
+            if time.monotonic() >= deadline:
+                raise TimeoutError("等待现场确认超过 2 分钟，试跑会话已结束")
+            if approved.wait(0.1):
+                check_cancel(cancel)
+                return True
+            now = time.monotonic()
+            if now >= next_feedback:
+                robot.state()  # Keep Kortex connected while checking that the arm remains ready.
+                next_feedback = now + 2
 
     with policy_session(connection(config), cancel=cancel, log=log) as predict:
         check_cancel(cancel)
@@ -79,9 +92,10 @@ def trial(config, task, password, rounds, cancel, approved, post, *, horizon=10)
         with cameras(config["top"], config["wrist"] or f"rtsp://{config['ip']}/color") as feeds:
             check_cancel(cancel)
             with connect(config["ip"], config["username"], password) as robot:
-                run(task, robot, feeds, predict, True, rounds, 1, reach=True, preview_first=True,
-                    confirm=confirm, cancel=cancel, log=log, horizon=horizon,
-                    show_observation=lambda obs: post("photos", thumbnails(obs)),
+                run(task, robot, feeds, predict, execute=True, rounds=80, speed=1, reach=True, preview_first=True,
+                    confirm=confirm, confirm_next=confirm, cancel=cancel, log=log, horizon=horizon,
+                    approach_only=task == "拿起蓝色方块",
+                    show_observation=lambda round_number, obs: post("photos", (round_number, thumbnails(obs))),
                     show_plan=lambda deg, initial, goal: post(
                         "plan", f"预览航点 · 最大关节位移 {deg:.1f}°，夹爪 {initial:.1%} → {goal:.1%}"))
 
@@ -89,7 +103,7 @@ def trial(config, task, password, rounds, cancel, approved, post, *, horizon=10)
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("JARVIS · 机械臂试跑")
+        root.title("JARVIS · 机械臂试跑（同一会话逐步确认）")
         self.config = defaults()
         config_error = None
         try:
@@ -132,9 +146,7 @@ class App:
         self.go.pack(side="left")
         self.stop = ttk.Button(bar, text="停止试跑", command=self.abort, state="disabled")
         self.stop.pack(side="left", padx=6)
-        self.one = tk.BooleanVar(value=False)
-        self.onebox = ttk.Checkbutton(bar, text="只走一轮", variable=self.one)
-        self.onebox.pack(side="left")
+        ttk.Label(bar, text="每次确认执行一轮").pack(side="left", padx=(0, 8))
         self.short = tk.BooleanVar(value=False)
         self.shortbox = ttk.Checkbutton(bar, text="试验五步窗口", variable=self.short)
         self.shortbox.pack(side="left")
@@ -233,24 +245,24 @@ class App:
         self.lines = [f"指令：{task}"]
         self.plan.configure(text="")
         self.photos.clear()
-        for view in self.views:
+        for camera, view in zip(("顶视", "腕部"), self.views):
+            view.master.configure(text=f"{camera} · 预览快照")
             view.configure(image="", text="等待本次预览")
         if self.logwin and self.logwin.winfo_exists():
             self.text.delete("1.0", "end")
             self.text.insert("end", self.lines[0] + "\n")
         self.go.configure(state="disabled", text="正在预览")
         self.stop.configure(state="normal")
-        for w in (self.entry, self.onebox, self.shortbox, self.settings):
+        for w in (self.entry, self.shortbox, self.settings):
             w.configure(state="disabled")
         self.status.set("正在连接云端并加载模型…")
-        rounds = 1 if self.one.get() else 80
         horizon = 5 if self.short.get() else 10
         def post(kind, value):
             self.queue.put((kind, value))
         def worker():
             try:
-                trial(dict(self.config), task, password, rounds, self.cancel, self.approved, post, horizon=horizon)
-                result = "已结束 · 请根据现场画面判断抓取结果"
+                trial(dict(self.config), task, password, self.cancel, self.approved, post, horizon=horizon)
+                result = "本次试跑已结束 · 请核对实物"
             except InterruptedError:
                 result = "试跑已停止"
             except Exception as exc:
@@ -280,16 +292,26 @@ class App:
                 kind, value = self.queue.get_nowait()
             except Empty:
                 break
-            if kind == "photos":
-                self.photos = [tk.PhotoImage(data=base64.b64encode(b), format="png") for b in value]
-                for view, photo in zip(self.views, self.photos):
+            if kind in ("photos", "review_photos"):
+                round_number, photos = value
+                if kind == "review_photos":
+                    caption = f"第 {round_number} 轮结束后"
+                else:
+                    caption = "预览快照" if round_number == 0 else f"第 {round_number} 轮观测"
+                self.photos = [tk.PhotoImage(data=base64.b64encode(b), format="png") for b in photos]
+                for camera, view, photo in zip(("顶视", "腕部"), self.views, self.photos):
+                    view.master.configure(text=f"{camera} · {caption}")
                     view.configure(image=photo, text="", width=0)
             elif kind == "plan":
                 self.plan.configure(text=value)
             elif kind == "confirm" and not self.cancel.is_set():
                 self.waiting = True
-                self.go.configure(state="normal", text="执行指令")
-                self.status.set("预览完成 · 确认桌面、目标方块及手臂周围情况后可执行")
+                if value == 0:
+                    self.go.configure(state="normal", text="执行指令")
+                    self.status.set("预览完成 · 确认桌面、目标方块及手臂周围情况后可执行")
+                else:
+                    self.go.configure(state="normal", text="执行下一步")
+                    self.status.set(f"第 {value} 轮已停稳 · 确认方向和周围间隙后可继续")
             elif kind in ("log", "status", "done"):
                 self.lines.append(value)
                 if self.logwin and self.logwin.winfo_exists():
@@ -305,7 +327,7 @@ class App:
                         return
                     self.go.configure(state="normal", text="预览指令")
                     self.stop.configure(state="disabled")
-                    for w in (self.entry, self.onebox, self.shortbox, self.settings):
+                    for w in (self.entry, self.shortbox, self.settings):
                         w.configure(state="normal")
         if self.busy:
             self.elapsed.configure(text=f"本次已用 {int(time.monotonic()-self.started)} 秒")
