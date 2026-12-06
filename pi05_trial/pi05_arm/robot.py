@@ -8,6 +8,7 @@ REFS = (0, 340, 180, 214, 0, 310, 90)
 WINDOW = 10  # 0.5 s of a 20 Hz demonstration
 MAX_RAW_DEG = 8.0
 MAX_STEP_DEG = 1.5
+REACH_STEP_DEG = 4.0
 MAX_SPEED_DPS = 2.0
 MIN_SPEED_DPS = 0.5
 MIN_DURATION_S = 3.0
@@ -39,30 +40,83 @@ def limited_grip(goal, measured):
     return max(0.0, min(1.0, measured + delta))
 
 
-def limited_target(goal, measured):
+def limited_target(goal, measured, *, reach=False):
     """Shrink the entire joint displacement vector by one factor to preserve its direction."""
     distance = difference_deg(goal, measured)
-    scale = MAX_STEP_DEG / distance if distance > MAX_STEP_DEG else 1.0
+    limit = REACH_STEP_DEG if reach else MAX_STEP_DEG
+    scale = limit / distance if distance > limit else 1.0
     joints = [q + (t - q) * scale for t, q in zip(goal[:7], measured[:7])]
-    return joints + [limited_grip(goal[-1], measured[-1])]
+    grip = measured[-1] + (goal[-1] - measured[-1]) * scale if reach else goal[-1]
+    return joints + [limited_grip(grip, measured[-1])]
 
 
-def waypoint_duration(speed):
+def waypoint_duration(speed, distance=None):
     if not MIN_SPEED_DPS <= speed <= MAX_SPEED_DPS:
         raise ValueError(f"关节速度范围为 {MIN_SPEED_DPS}–{MAX_SPEED_DPS} °/s")
+    if distance is not None:
+        return max(1.0, 2.0 * distance / speed)
     return MIN_DURATION_S * MAX_SPEED_DPS / speed
 
 
-def target_for(actions, measured):
+def target_for(actions, measured, *, reach=False, horizon=WINDOW):
+    if horizon not in (5, 10):
+        raise ValueError("动作窗口只支持 5 或 10 步")
     if not isinstance(actions, list) or len(actions) != 50 or any(
         not isinstance(a, list) or len(a) != 8 or
         not all(type(x) in (int, float) and math.isfinite(x) for x in a) for a in actions
     ):
         raise ValueError("云端动作应为 50 × 8 个有限数值")
-    for action in actions[:WINDOW]:
-        if difference_deg(action, measured) > MAX_RAW_DEG or not -0.05 <= action[7] <= 1.05:
-            raise ValueError("预测超出本轮试运行范围（8° / 夹爪 0–1，允许 0.05 数值偏差）")
-    return limited_target(actions[WINDOW - 1], measured)
+    for step, action in enumerate(actions[:horizon], 1):
+        for axis, (actual, goal) in enumerate(zip(measured[:7], action[:7]), 1):
+            delta = math.degrees(goal - actual)
+            if abs(delta) > MAX_RAW_DEG:
+                raise ValueError(f"第{step}步 J{axis} 越界：实测 {math.degrees(actual):.2f}°，"
+                                 f"预测 {math.degrees(goal):.2f}°，偏差 {delta:+.2f}°，限值 ±{MAX_RAW_DEG:g}°")
+        if not -0.05 <= action[7] <= 1.05:
+            raise ValueError(f"第{step}步夹爪越界：预测 {action[7]:.4f}，允许范围 [-0.05, 1.05]")
+    return limited_target(actions[horizon - 1], measured, reach=reach)
+
+
+# The seven-axis Gen3 has bounded joints J2, J4 and J6. Keep the dataset's
+# continuous branches for policy input and use the controller's branch on the wire.
+BOUNDED_AXES = (1, 3, 5)
+
+
+def waypoint_angles(pose):
+    degrees = [math.degrees(q) % 360 for q in pose[:7]]
+    for axis in BOUNDED_AXES:
+        if degrees[axis] >= 180:
+            degrees[axis] -= 360
+    return degrees
+
+
+def feasible_fraction(errors, invalid_position, current_deg, sent_deg):
+    """A shorter point on this segment, only for a confirmed endpoint limit."""
+    fraction = 1.0
+    for error in errors:
+        axis = error.index
+        if error.error_type != invalid_position or axis not in BOUNDED_AXES:
+            return None
+        lo, hi = error.min_value, error.max_value
+        start, goal = current_deg[axis], sent_deg[axis]
+        if (not all(map(math.isfinite, (lo, hi, start, goal)))
+                or not lo < hi or not lo <= start <= hi or lo <= goal <= hi
+                or not math.isclose(error.error_value, goal, rel_tol=0, abs_tol=0.001)
+                or abs(goal - start) > MAX_RAW_DEG):
+            return None
+        # Leave half the available travel on the limited joint as clearance.
+        edge = hi if goal > hi else lo
+        fraction = min(fraction, 0.5 * (edge - start) / (goal - start))
+    return fraction if 0 < fraction < 1 else None
+
+
+def check_cancel(event):
+    if event is not None and event.is_set():
+        raise InterruptedError("操作已取消")
+
+
+class ArmInMotion(RuntimeError):
+    """Transient state between a waypoint notification and stationary feedback."""
 
 
 class Robot:
@@ -71,31 +125,68 @@ class Robot:
 
     def state(self):
         feedback = self.cyclic.RefreshFeedback(options=self.options)
+        state = measured_state(feedback)
+        if feedback.base.active_state == self.pb.ARMSTATE_SERVOING_PLAYING_SEQUENCE:
+            raise ArmInMotion("机械臂仍在执行航点")
         if feedback.base.active_state != self.pb.ARMSTATE_SERVOING_READY:
             raise RuntimeError(f"机械臂未处于可执行高层指令的静止状态 ({feedback.base.active_state})")
-        if any(not math.isfinite(j.velocity) or abs(j.velocity) > 1 for j in feedback.actuators):
-            raise RuntimeError("机械臂仍在运动")
-        return measured_state(feedback)
+        if any(not math.isfinite(j.velocity) for j in feedback.actuators):
+            raise ValueError("关节速度反馈无效")
+        if any(abs(j.velocity) > 1 for j in feedback.actuators):
+            raise ArmInMotion("机械臂仍在运动")
+        return state
+
+    def settled_state(self):
+        deadline = time.monotonic() + 1.5
+        steady = 0
+        while time.monotonic() < deadline:
+            try:
+                state = self.state()
+                steady += 1
+                if steady == 3 and time.monotonic() <= deadline:
+                    return state
+            except ArmInMotion:
+                steady = 0
+            time.sleep(0.03)
+        raise TimeoutError("航点结束后未连续三次读到就绪且停稳的反馈")
 
     def stop(self):
         self.base.Stop(options=self.options)
 
-    def move(self, target, origin, expires, speed=MAX_SPEED_DPS):
+    def move(self, target, origin, expires, speed=MAX_SPEED_DPS, *, reach=False, cancel=None, log=print):
         current = self.state()
         if difference_deg(current, origin) > 0.75 or abs(current[-1] - origin[-1]) > 0.04:
             raise ValueError("推理期间实测姿态发生变化")
-        target = limited_target(target, current)
+        target = limited_target(target, current, reach=reach)
         distance = difference_deg(current, target)
         trajectory = self.pb.WaypointList()
         point = trajectory.waypoints.add().angular_waypoint
-        point.angles.extend(math.degrees(x) % 360 for x in target[:7])
+        point.angles.extend(waypoint_angles(target))
         point.maximum_velocities.extend([speed] * 7)
-        point.duration = waypoint_duration(speed)
+        point.duration = waypoint_duration(speed, distance if reach else None)
+        shortened = False
         if distance > 0.15:
             report = self.base.ValidateWaypointList(trajectory, options=self.options)
-            if report.trajectory_error_report.trajectory_error_elements:
-                raise RuntimeError(f"Kortex 拒绝航点（最大位移 {distance:.2f}°，速度上限 {speed:g}°/s，"
-                                   f"时长 {point.duration:.2f}s）\n{report.trajectory_error_report}")
+            errors = report.trajectory_error_report.trajectory_error_elements
+            if errors:
+                fraction = feasible_fraction(errors, self.pb.TRAJECTORY_ERROR_TYPE_INVALID_JOINT_POSITION,
+                                             waypoint_angles(current), list(point.angles))
+                if fraction is None or distance * fraction <= 0.15:
+                    raise RuntimeError(f"Kortex 拒绝航点（最大位移 {distance:.2f}°，速度上限 {speed:g}°/s，"
+                                       f"时长 {point.duration:.2f}s）\n{report.trajectory_error_report}")
+                log(f"Kortex 目标位置超限，原目标未下发；按 {fraction:.1%} 缩短整段后重新校验。"
+                    f"\n{report.trajectory_error_report}", flush=True)
+                shortened = True
+                target = [q + fraction * (t - q) for q, t in zip(current[:7], target[:7])] + [current[-1]]
+                distance = difference_deg(current, target)
+                point.angles[:] = waypoint_angles(target)
+                # Keep the original duration: this correction only slows the segment.
+                check_cancel(cancel)
+                if time.monotonic() > expires:
+                    raise TimeoutError("重新校验前预测已过期")
+                retry = self.base.ValidateWaypointList(trajectory, options=self.options)
+                if retry.trajectory_error_report.trajectory_error_elements:
+                    raise RuntimeError(f"Kortex 拒绝缩短后的航点\n{retry.trajectory_error_report}")
             events = Queue()
 
             def on_action(n):
@@ -107,25 +198,45 @@ class Robot:
             try:
                 if time.monotonic() > expires:
                     raise TimeoutError("预测已过期")
+                check_cancel(cancel)
                 self.base.ExecuteWaypointTrajectory(trajectory, options=self.options)
-                try:
-                    event = events.get(timeout=point.duration + 4)
-                except Empty:
-                    raise TimeoutError("等待 Kortex 航点结束超时") from None
+                until = time.monotonic() + point.duration + 4
+                while True:
+                    check_cancel(cancel)
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("等待 Kortex 航点结束超时")
+                    try:
+                        event = events.get(timeout=min(0.1, remaining))
+                        break
+                    except Empty:
+                        continue
                 if event.action_event != self.pb.ACTION_END:
                     raise RuntimeError(f"Kortex 中止了航点\n{event}")
             finally:
                 self.base.Unsubscribe(handle, options=self.options)
         elif time.monotonic() > expires:
             raise TimeoutError("预测已过期")
-        current = self.state()
+        current = self.settled_state() if distance > 0.15 else self.state()
         if difference_deg(current, target) > 0.8:
             raise RuntimeError("实测关节未到达本轮航点")
+        log(f"到位反馈 | 最大实测关节位移 {difference_deg(origin, current):.2f}° | "
+              f"目标误差 {difference_deg(current, target):.2f}°", flush=True)
+        if shortened:
+            log("仅完成缩短航点，本轮夹爪跳过，下一轮重新观察。", flush=True)
+            return
         grip_target = limited_grip(target[-1], current[-1])
-        if abs(current[-1] - grip_target) > 0.01:
+        send_grip = abs(current[-1] - grip_target) > 0.01
+        log(f"夹爪 | 实测 {current[-1]:.2%} | 受限目标 {grip_target:.2%} | "
+              f"{'请求下发' if send_grip else '差值未过门槛'}", flush=True)
+        if send_grip:
             command = self.pb.GripperCommand(mode=self.pb.GRIPPER_POSITION)
             finger = command.gripper.finger.add()
             finger.finger_identifier, finger.value = 1, grip_target
+            check_cancel(cancel)
+            if time.monotonic() >= expires:
+                log("夹爪目标已过期，本轮跳过，等待重新观察。", flush=True)
+                return
             self.base.SendGripperCommand(command, options=self.options)
 
 
